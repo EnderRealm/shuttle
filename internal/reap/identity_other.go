@@ -23,3 +23,5 @@ func sessionMembers(int) ([]sessionMember, error) { return nil, errNoIdentity }
 func userProcesses() ([]member, error) { return nil, errNoIdentity }
 
 func processState(int) (member, bool, error) { return member{}, false, errNoIdentity }
+
+func processEnviron(int) ([]string, error) { return nil, errNoIdentity }

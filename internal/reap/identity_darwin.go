@@ -95,17 +95,57 @@ func processIsRun(pid int, dir string) (bool, error) {
 // then argc NUL-terminated argv strings; whatever follows them is the
 // environment and is not argv, so exactly argc strings are taken.
 func parseProcArgs(buf []byte) ([]string, error) {
+	argv, _, err := splitProcArgs(buf)
+	return argv, err
+}
+
+// processEnviron is the environment the process was exec'd with, as
+// kern.procargs2 answers it for a process of the same uid.
+func processEnviron(pid int) ([]string, error) {
+	buf, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil {
+		return nil, fmt.Errorf("kern.procargs2 %d: %w", pid, err)
+	}
+	env, err := parseProcEnv(buf)
+	if err != nil {
+		return nil, fmt.Errorf("kern.procargs2 %d: %w", pid, err)
+	}
+	return env, nil
+}
+
+// parseProcEnv reads the environment out of a kern.procargs2 answer: the
+// NUL-terminated strings after argv, up to the empty string that ends them.
+// What follows that is the kernel's own apple strings, not the environment.
+func parseProcEnv(buf []byte) ([]string, error) {
+	_, rest, err := splitProcArgs(buf)
+	if err != nil {
+		return nil, err
+	}
+	var env []string
+	for len(rest) > 0 {
+		end := bytes.IndexByte(rest, 0)
+		if end <= 0 {
+			break
+		}
+		env = append(env, string(rest[:end]))
+		rest = rest[end+1:]
+	}
+	return env, nil
+}
+
+// splitProcArgs is a kern.procargs2 answer's argv and what follows it.
+func splitProcArgs(buf []byte) ([]string, []byte, error) {
 	if len(buf) < 4 {
-		return nil, fmt.Errorf("%d byte answer", len(buf))
+		return nil, nil, fmt.Errorf("%d byte answer", len(buf))
 	}
 	argc := int(int32(binary.LittleEndian.Uint32(buf[:4])))
 	if argc < 0 {
-		return nil, fmt.Errorf("argc %d", argc)
+		return nil, nil, fmt.Errorf("argc %d", argc)
 	}
 	rest := buf[4:]
 	end := bytes.IndexByte(rest, 0)
 	if end < 0 {
-		return nil, errors.New("unterminated exec path")
+		return nil, nil, errors.New("unterminated exec path")
 	}
 	rest = rest[end:]
 	for len(rest) > 0 && rest[0] == 0 {
@@ -115,12 +155,12 @@ func parseProcArgs(buf []byte) ([]string, error) {
 	for len(argv) < argc {
 		end := bytes.IndexByte(rest, 0)
 		if end < 0 {
-			return nil, fmt.Errorf("argv holds %d of %d arguments", len(argv), argc)
+			return nil, nil, fmt.Errorf("argv holds %d of %d arguments", len(argv), argc)
 		}
 		argv = append(argv, string(rest[:end]))
 		rest = rest[end+1:]
 	}
-	return argv, nil
+	return argv, rest, nil
 }
 
 // sessionMembers is every live process whose session id is sid, with its

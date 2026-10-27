@@ -47,6 +47,19 @@ func TestParseProcArgsRejectsAShortBuffer(t *testing.T) {
 	}
 }
 
+func TestParseProcEnvStopsAtTheEnvironmentsEnd(t *testing.T) {
+	env := []string{"PATH=/usr/bin", SegmentEnv("/runs/a")}
+	buf := append(procArgs(2, "/bin/sh", []string{"sh", "-c"}, env), 0)
+	buf = append(buf, "executable_path=/bin/sh\x00"...)
+	got, err := parseProcEnv(buf)
+	if err != nil {
+		t.Fatalf("parseProcEnv: %v", err)
+	}
+	if strings.Join(got, " ") != strings.Join(env, " ") {
+		t.Fatalf("env = %q, want %q", got, env)
+	}
+}
+
 func TestParseProcArgsReadsThisProcess(t *testing.T) {
 	buf, err := unix.SysctlRaw("kern.procargs2", os.Getpid())
 	if err != nil {

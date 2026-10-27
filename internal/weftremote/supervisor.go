@@ -36,6 +36,10 @@ var afterWorkerSpawn = func() {}
 // so a test can drive a boundary that will not empty.
 var containSegment = reap.Contain
 
+// containTree is the sweep of what is left of a segment's process tree. A var
+// so a test can watch it, or drive a tree that will not empty.
+var containTree = reap.ContainTree
+
 type activeSegment struct {
 	stdin    io.WriteCloser
 	contract string
@@ -421,6 +425,9 @@ func (s *Supervisor) runSegment(runID string) ([]string, error) {
 			return nil, err
 		}
 	}
+	if err := s.containTree(run, segment, runDir); err != nil {
+		return nil, err
+	}
 	select {
 	case <-stderrDone:
 	case <-time.After(segmentKillGrace):
@@ -675,6 +682,24 @@ func (s *Supervisor) contain(run *ledger.WeftRun, segment ledger.WeftSegment, ru
 	return nil
 }
 
+// containTree is the rest of that boundary for every segment kind: the git
+// and tk a worker runs unsandboxed lead process groups of their own, so a
+// worker that dies leaves them running — a landing step's push still moving
+// the remote a reconcile would observe. Until no process carries the
+// segment's environment the segment is not settled, so no reconcile is
+// dispatched and its reservation is retained.
+func (s *Supervisor) containTree(run *ledger.WeftRun, segment ledger.WeftSegment, runDir string) error {
+	ids := segmentIDs(s.hostID, run.ID, segment, "")
+	c, err := containTree(runDir)
+	if c.Found() {
+		s.log.Printf("weft segment %s: process tree containment %s", ids, c)
+	}
+	if err != nil {
+		return fmt.Errorf("weft segment %s: process tree containment: %w; reservation retained", ids, err)
+	}
+	return nil
+}
+
 func waitProcessGroupGone(pgid int, grace time.Duration) bool {
 	deadline := time.Now().Add(grace)
 	for {
@@ -771,6 +796,7 @@ func (s *Supervisor) environ(homeDir, runDir, oauthToken string) []string {
 		"LOOM_HOME=" + s.cfg.Paths.LoomHome, "TZ=" + s.cfg.Timezone, "LANG=en_US.UTF-8",
 		"DISABLE_TELEMETRY=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
 		"CLAUDE_CODE_OAUTH_TOKEN=" + oauthToken,
+		reap.SegmentEnv(runDir),
 	}
 }
 
