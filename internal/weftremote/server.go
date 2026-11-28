@@ -127,7 +127,7 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 	// reservation a waiting entry needs.
 	s.segments = NewSupervisor(cfg, store, home, logger, &s.stateMu)
 	s.segments.settled = s.dispatch
-	s.segments.reapDispatch = func() ledger.WeftDispatch { return s.cleanupDispatch("reap") }
+	s.segments.reapDispatch = func() ledger.WeftDispatch { return s.cleanupDispatch("reap", s.readCatalog) }
 	s.segments.reapCommitted = func() { s.cleanupOwed.Store(true) }
 	s.segments.hostID = hostID
 	return s, nil

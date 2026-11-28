@@ -9,8 +9,16 @@ import (
 // handleRepositories lists every repository with its holder and dispatch
 // state (§6.2, §7.5), the projects bound to each as tk reads them now.
 func (s *Service) handleRepositories(w http.ResponseWriter) {
-	if _, err := s.syncCatalog(); err != nil {
+	c, err := s.clientCatalog()
+	if err != nil {
 		s.catalogError(w, err)
+		return
+	}
+	s.stateMu.Lock()
+	err = s.recordCatalog(c)
+	s.stateMu.Unlock()
+	if err != nil {
+		s.v2Internal(w, err)
 		return
 	}
 	s.stateMu.RLock()
@@ -42,7 +50,7 @@ func (s *Service) handleContinue(w http.ResponseWriter, r *http.Request, reposit
 		if !validProtocolID(repositoryID) {
 			return refused("repository_not_found", "%s is not a repository on host %s", repositoryID, s.hostID), nil
 		}
-		c, err := s.readCatalog()
+		c, err := s.clientCatalog()
 		if err != nil {
 			return nil, err
 		}

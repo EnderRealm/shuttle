@@ -503,7 +503,7 @@ func (s *Service) pruneRetention() error {
 func (s *Service) watchCatalog(ctx context.Context) {
 	ticker := time.NewTicker(s.catalogPoll)
 	defer ticker.Stop()
-	var reported string
+	var reported, leftOut string
 	for {
 		select {
 		case <-ctx.Done():
@@ -518,6 +518,15 @@ func (s *Service) watchCatalog(ctx context.Context) {
 		c, err := s.syncCatalog()
 		if err == nil {
 			s.dispatchWith(c, owed)
+			// A left-out project stays left out until tk's config changes; it
+			// is logged when the set changes, not on every poll.
+			if set := strings.Join(c.leftOut, "\x00"); set != leftOut {
+				s.logLeftOut(c)
+				if set == "" {
+					s.log.Printf("weft catalog host=%s: no registered project is left out of the catalog", s.hostID)
+				}
+				leftOut = set
+			}
 		} else if owed {
 			s.cleanupOwed.Store(true)
 		}

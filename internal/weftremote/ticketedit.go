@@ -59,7 +59,7 @@ func (s *Service) handleTicketEdit(w http.ResponseWriter, r *http.Request, proje
 // it wrote.
 func (s *Service) writeTicket(project, slug string, write func(tx *ledger.WeftTx, c *catalog, id string) (bool, error)) (v2Commit, error) {
 	id := project + "/" + slug
-	c, err := s.readCatalog()
+	c, err := s.clientCatalog()
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func (s *Service) writeTicket(project, slug string, write func(tx *ledger.WeftTx
 		// event; one that wrote is read back and recorded, raising
 		// catalog_revision before the response's as_of is taken.
 		if wrote {
-			if c, err = s.readCatalog(); err != nil {
+			if c, err = s.clientCatalog(); err != nil {
 				return v2Outcome{}, err
 			}
 			if err := s.recordCatalogTx(tx, c); err != nil {

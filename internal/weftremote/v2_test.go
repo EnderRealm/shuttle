@@ -1352,9 +1352,92 @@ func TestCatalogRefusesAnIncompleteTKRead(t *testing.T) {
 	if err := os.Remove(catalogFile); err != nil {
 		t.Fatal(err)
 	}
-	s.projects["_root"] = filepath.Join(s.code, "weft")
+	s.get("/v2/projects")
+	fine, err := os.ReadFile(filepath.Join(s.central, "tickets", "weft", "fine-0001.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.central, "tickets", "weft", "fine-copy.md"), fine, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refuse("fine-copy.md")
+}
+
+// A registered name outside the contract's project id is not an incomplete
+// read: that project is left out and every other project is served as before.
+// Each client read that leaves it out names it in the host's log; the watch
+// poll names it only when the set it leaves out changes, and says so when
+// that set empties.
+func TestCatalogLeavesOutAnUnservableProjectName(t *testing.T) {
+	s := newStudio(t)
+	s.probed()
+	s.ticket("weft", "fine-0001", "Fine", ticket.StatusReady)
+	before := s.get("/v2/projects")["projects"]
+
+	s.checkout("NextBoard")
+	s.projects["NextBoard"] = filepath.Join(s.code, "NextBoard")
+	s.projects["_root"] = ""
 	s.writeConfig()
-	refuse("_root")
+	s.ticket("NextBoard", "board-0001", "Board", ticket.StatusReady)
+	logs := s.capture()
+	leftOut := func(name string) int {
+		line := fmt.Sprintf("%s registers %q, which is not a project id this contract can serve; it is left out of the catalog", s.tkConfig, name)
+		return strings.Count(logs.String(), line)
+	}
+	const reads = 2
+	for range reads {
+		after := s.get("/v2/projects")["projects"]
+		if !reflect.DeepEqual(after, before) {
+			t.Fatalf("projects with unservable names registered =\n%v\nwant\n%v", after, before)
+		}
+	}
+	s.get("/v2/tickets?project=weft")
+	s.errorBody(http.MethodGet, "/v2/tickets?project=NextBoard", http.StatusNotFound, "project_not_found")
+	s.get("/v2/repositories")
+	s.get("/v2/folders?path=" + s.code)
+	if rec := s.request(t, http.MethodPost, "/v2/queue/e-20200101T000000Z-00000000/cancel", "cancel", revisionBody(1)); rec.Code != http.StatusNotFound {
+		t.Fatalf("cancel of an unknown entry = %d %s", rec.Code, rec.Body.String())
+	}
+	clientReads := reads + 5
+	for _, name := range []string{"NextBoard", "_root"} {
+		if got := leftOut(name); got != clientReads {
+			t.Errorf("log names %s left out %d times over %d client reads:\n%s", name, got, clientReads, logs.String())
+		}
+	}
+
+	logs = s.capture()
+	s.service.catalogPoll = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.service.watchCatalog(ctx)
+	waitFor(t, func() bool { return leftOut("NextBoard") == 1 && leftOut("_root") == 1 })
+	// A ticket edit is a catalog event only a poll after it records: each
+	// one seen is a poll that ran with the left-out set unchanged.
+	for _, title := range []string{"Fine, edited", "Fine, edited again"} {
+		asOf, err := s.store.WeftAsOf()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.ticket("weft", "fine-0001", title, ticket.StatusReady)
+		waitFor(t, func() bool {
+			now, err := s.store.WeftAsOf()
+			return err == nil && now > asOf
+		})
+	}
+	if leftOut("NextBoard") != 1 || leftOut("_root") != 1 {
+		t.Fatalf("polls with an unchanged left-out set logged it again:\n%s", logs.String())
+	}
+	delete(s.projects, "_root")
+	s.writeConfig()
+	waitFor(t, func() bool { return leftOut("NextBoard") == 2 })
+	if leftOut("_root") != 1 {
+		t.Fatalf("poll after _root was unregistered names it:\n%s", logs.String())
+	}
+	delete(s.projects, "NextBoard")
+	s.writeConfig()
+	waitFor(t, func() bool {
+		return strings.Contains(logs.String(), "no registered project is left out of the catalog")
+	})
 }
 
 func TestRunHistoryQuestionsAndDashboard(t *testing.T) {

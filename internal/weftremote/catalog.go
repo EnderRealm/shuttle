@@ -30,7 +30,9 @@ const (
 )
 
 // v2ProjectID is the contract's project id; a config.yaml entry outside it —
-// Root's reserved _root among them — cannot be served as a project.
+// Root's reserved _root among them — cannot be served as a project. The read
+// is still complete, so the entry is left out, and every other project is
+// served.
 var v2ProjectID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 // catalogProject is one project registered in tk's config.yaml, its binding
@@ -60,6 +62,8 @@ type catalog struct {
 	projects []*catalogProject
 	byName   map[string]*catalogProject
 	trials   trialStores
+	// leftOut is every registered name outside v2ProjectID, sorted.
+	leftOut []string
 }
 
 // incompleteReadError is a tk read that may not hold every ticket there is.
@@ -71,6 +75,9 @@ func (e *incompleteReadError) Error() string {
 	return "tk read is incomplete: " + strings.Join(e.diagnostics, "; ")
 }
 
+// readCatalog is one complete tk read. It does not log the projects it leaves
+// out: every client request reads through clientCatalog, and the watch poll
+// logs them when the set changes.
 func (s *Service) readCatalog() (*catalog, error) {
 	cfg, err := tkconfig.Load(s.cfg.Paths.TKConfig)
 	if err != nil {
@@ -81,13 +88,7 @@ func (s *Service) readCatalog() (*catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	problems := snapshotProblems(snap)
-	for _, name := range cfg.Names() {
-		if !v2ProjectID.MatchString(name) {
-			problems = append(problems, fmt.Sprintf("%s registers %q, which is not a project id this contract can serve", s.cfg.Paths.TKConfig, name))
-		}
-	}
-	if len(problems) > 0 {
+	if problems := snapshotProblems(snap); len(problems) > 0 {
 		return nil, &incompleteReadError{diagnostics: problems}
 	}
 	byNamespace := map[string][]*ticket.Ticket{}
@@ -98,6 +99,10 @@ func (s *Service) readCatalog() (*catalog, error) {
 	homes := homeDirectories()
 	c := &catalog{store: store, snap: snap, byName: map[string]*catalogProject{}, trials: trialStores{}}
 	for _, name := range cfg.Names() {
+		if !v2ProjectID.MatchString(name) {
+			c.leftOut = append(c.leftOut, name)
+			continue
+		}
 		p := bindProject(name, s.cfg.Weft.Repositories[name], homes)
 		p.Tickets = byNamespace[name]
 		ticket.SortByStatusPriorityID(p.Tickets)
@@ -111,6 +116,26 @@ func (s *Service) readCatalog() (*catalog, error) {
 		c.byName[name] = p
 	}
 	return c, nil
+}
+
+// clientCatalog is readCatalog for a client request: every project the read
+// leaves out is named in the host's log, so one missing from what the client
+// is answered with is never silently dropped.
+func (s *Service) clientCatalog() (*catalog, error) {
+	c, err := s.readCatalog()
+	if err != nil {
+		return nil, err
+	}
+	s.logLeftOut(c)
+	return c, nil
+}
+
+// logLeftOut names in the host's log each project the read left out, and why.
+func (s *Service) logLeftOut(c *catalog) {
+	for _, name := range c.leftOut {
+		s.log.Printf("weft catalog host=%s: %s registers %q, which is not a project id this contract can serve; it is left out of the catalog",
+			s.hostID, s.cfg.Paths.TKConfig, name)
+	}
 }
 
 // snapshotProblems is why a tk read may not hold every ticket there is, or
@@ -355,7 +380,7 @@ type catalogView struct {
 }
 
 func (s *Service) readCatalogView() (*catalogView, error) {
-	c, err := s.readCatalog()
+	c, err := s.clientCatalog()
 	if err != nil {
 		return nil, err
 	}

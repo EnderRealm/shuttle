@@ -274,17 +274,18 @@ func (s *Service) dispatchConfig(c *catalog) ledger.WeftDispatch {
 	return d
 }
 
-// cleanupDispatch is dispatchConfig over a fresh tk read, for a commit that
-// may make a retained run qualify for host-started cleanup (§6.8) and has no
-// read of its own. While cleanup is not served nothing is read. Either way the
+// cleanupDispatch is dispatchConfig over a fresh tk read through read —
+// clientCatalog for a client request, readCatalog otherwise — for a commit
+// that may make a retained run qualify for host-started cleanup (§6.8) and has
+// no read of its own. While cleanup is not served nothing is read. Either way the
 // dispatch base, which cleans nothing, is answered; a read that fails is
 // logged against what and owes the next dispatch's pass over every retained
 // run, which is how the run this commit could not evaluate is reached.
-func (s *Service) cleanupDispatch(what string) ledger.WeftDispatch {
+func (s *Service) cleanupDispatch(what string, read func() (*catalog, error)) ledger.WeftDispatch {
 	if !s.served("cleanup") {
 		return s.segments.dispatchBase()
 	}
-	c, err := s.readCatalog()
+	c, err := read()
 	if err != nil {
 		s.cleanupOwed.Store(true)
 		s.log.Printf("weft cleanup host=%s: %s evaluated no run for host cleanup, tk could not be read; the next dispatch owes the pass: %v", s.hostID, what, err)
@@ -547,7 +548,7 @@ func (s *Service) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		if trial {
 			return s.trialCommit(req.Ticket, project, req.Checkout, req.Environment, key)
 		}
-		c, err := s.readCatalog()
+		c, err := s.clientCatalog()
 		if err != nil {
 			return nil, err
 		}
@@ -695,7 +696,7 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request, entryID s
 		if !validProtocolID(entryID) {
 			return refused("entry_not_found", "%s is not a queue entry on host %s", entryID, s.hostID), nil
 		}
-		d := s.cleanupDispatch("cancel")
+		d := s.cleanupDispatch("cancel", s.clientCatalog)
 		return func(tx *ledger.WeftTx) (v2Outcome, error) {
 			entry, err := tx.CancelEntry(entryID, req.Revision)
 			if err != nil {
@@ -799,7 +800,7 @@ func (s *Service) handleCapacity(w http.ResponseWriter, r *http.Request) {
 		if users := len(s.cfg.Weft.AgentUsers); req.Cap > users {
 			return refused("malformed", "cap %d is more than the %d agent user(s) in weft.agent_users; each live segment runs as its own", req.Cap, users), nil
 		}
-		c, err := s.readCatalog()
+		c, err := s.clientCatalog()
 		if err != nil {
 			return nil, err
 		}
@@ -835,7 +836,7 @@ func (s *Service) handleRunCommand(w http.ResponseWriter, r *http.Request, runID
 			return refused("run_not_found", "%s is not a run on host %s", runID, s.hostID), nil
 		}
 		if command == "stop" {
-			d := s.cleanupDispatch("stop")
+			d := s.cleanupDispatch("stop", s.clientCatalog)
 			return func(tx *ledger.WeftTx) (v2Outcome, error) {
 				live, err := tx.StopRun(runID, req.Revision)
 				if err != nil {
@@ -863,7 +864,7 @@ func (s *Service) handleRunCommand(w http.ResponseWriter, r *http.Request, runID
 				return outcome, nil
 			}, nil
 		}
-		c, err := s.readCatalog()
+		c, err := s.clientCatalog()
 		if err != nil {
 			return nil, err
 		}
@@ -921,7 +922,7 @@ func (s *Service) answerCommit(body []byte, key, runID string) (v2Commit, error)
 	if !validProtocolID(runID) {
 		return refused("run_not_found", "%s is not a run on host %s", runID, s.hostID), nil
 	}
-	c, err := s.readCatalog()
+	c, err := s.clientCatalog()
 	if err != nil {
 		return nil, err
 	}
@@ -986,7 +987,7 @@ func (s *Service) retainedCommit(body []byte, key, runID, command string) (v2Com
 	if !validProtocolID(runID) {
 		return refused("run_not_found", "%s is not a run on host %s", runID, s.hostID), nil
 	}
-	c, err := s.readCatalog()
+	c, err := s.clientCatalog()
 	if err != nil {
 		return nil, err
 	}

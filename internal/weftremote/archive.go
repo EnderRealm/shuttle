@@ -193,7 +193,7 @@ func (s *Service) handleArchiveImport(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return refusedBy(err), nil
 		}
-		c, err := s.readCatalog()
+		c, err := s.clientCatalog()
 		if err != nil {
 			return nil, err
 		}

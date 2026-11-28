@@ -635,9 +635,12 @@ func TestHostCleanupRestartPassSurvivesUnreadableTK(t *testing.T) {
 	h.addWorktree(run)
 	h.ticket(id, ticket.StatusDone, 2)
 
-	// A registered name no project id can be makes every tk read incomplete.
-	h.projects["Not_A_Project"] = filepath.Join(h.code, "weft")
-	h.writeConfig()
+	// A namespace tk's catalog declares with no directory behind it makes
+	// every tk read incomplete.
+	catalogFile := filepath.Join(h.central, ticket.CatalogFile)
+	if err := os.WriteFile(catalogFile, []byte("namespaces:\n  ghost:\n    kind: project\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	h.restart()
 	if entries := h.cleanupEntries(run.ID); len(entries) != 0 {
 		t.Fatalf("a restart that could not read tk queued a cleanup: %+v", entries)
@@ -646,8 +649,9 @@ func TestHostCleanupRestartPassSurvivesUnreadableTK(t *testing.T) {
 		t.Fatalf("log lacks the unread restart pass:\n%s", h.logs.String())
 	}
 
-	delete(h.projects, "Not_A_Project")
-	h.writeConfig()
+	if err := os.Remove(catalogFile); err != nil {
+		t.Fatal(err)
+	}
 	h.service.dispatch()
 	waitFor(t, func() bool {
 		cleaned := h.run(run.ID)
@@ -823,15 +827,17 @@ func TestHostCleanupOwedAfterFailedReapRead(t *testing.T) {
 	}
 	park := h.parkedRun(parked)
 	h.addWorktree(park)
-	// A registered name no project id can be makes every tk read incomplete.
-	// Only tk's file is written: the running host's config is not touched.
-	readable, err := os.ReadFile(h.tkConfig)
-	if err != nil {
-		t.Fatal(err)
+	// A namespace tk's catalog declares with no directory behind it makes
+	// every tk read incomplete. Only tk's store is written: the running host's
+	// config is not touched.
+	catalogFile := filepath.Join(h.central, ticket.CatalogFile)
+	unreadable := func() {
+		if err := os.WriteFile(catalogFile, []byte("namespaces:\n  ghost:\n    kind: project\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	unreadable := string(readable) + "  Not_A_Project:\n    path: " + filepath.Join(h.code, "weft") + "\n"
-	tk := func(config string) {
-		if err := os.WriteFile(h.tkConfig, []byte(config), 0o600); err != nil {
+	readable := func() {
+		if err := os.Remove(catalogFile); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -853,7 +859,7 @@ func TestHostCleanupOwedAfterFailedReapRead(t *testing.T) {
 	runID := h.waitDispatched(entryOf(h.launch(halted, "holds"))["entry_id"].(string))
 	h.addWorktree(h.run(runID))
 	h.ticket(halted, ticket.StatusDone, 2)
-	tk(unreadable)
+	unreadable()
 	h.release(halted)
 	run := h.waitReaped(runID)
 	waitFor(t, func() bool {
@@ -864,7 +870,7 @@ func TestHostCleanupOwedAfterFailedReapRead(t *testing.T) {
 	if entries := h.cleanupEntries(runID); len(entries) != 0 || run.Disposition != ledger.WeftDispositionRetained {
 		t.Fatalf("a reap that could not read tk cleaned %+v: %+v", run, entries)
 	}
-	tk(string(readable))
+	readable()
 	h.service.dispatch()
 	cleaned(run)
 	h.settle()
@@ -872,7 +878,7 @@ func TestHostCleanupOwedAfterFailedReapRead(t *testing.T) {
 	// The stop is followed by no segment settling and so by no dispatch of
 	// its own: only its failed read owes the pass.
 	h.ticket(parked, ticket.StatusDone, 2)
-	tk(unreadable)
+	unreadable()
 	h.send(http.MethodPost, "/v2/runs/"+park.ID+"/stop", "stop", revisionBody(h.run(park.ID).Revision)).expect(t, http.StatusOK)
 	if !strings.Contains(h.logs.String(), "stop evaluated no run for host cleanup, tk could not be read") {
 		t.Fatalf("log lacks the unread stop:\n%s", h.logs.String())
@@ -881,7 +887,7 @@ func TestHostCleanupOwedAfterFailedReapRead(t *testing.T) {
 		len(h.cleanupEntries(park.ID)) != 0 {
 		t.Fatalf("a stop that could not read tk left %+v", after)
 	}
-	tk(string(readable))
+	readable()
 	h.service.dispatch()
 	cleaned(park)
 	h.settle()

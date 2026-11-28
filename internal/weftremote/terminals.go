@@ -142,7 +142,7 @@ func (s *Service) handleTerminalOpen(w http.ResponseWriter, r *http.Request) {
 func (s *Service) terminalTarget(target terminalTarget) (ledger.WeftTerminalOpen, error) {
 	switch target.Kind {
 	case ledger.WeftTargetProject:
-		c, err := s.readCatalog()
+		c, err := s.clientCatalog()
 		if err != nil {
 			return ledger.WeftTerminalOpen{}, err
 		}
@@ -196,7 +196,7 @@ func (s *Service) terminalTarget(target terminalTarget) (ledger.WeftTerminalOpen
 		if err != nil {
 			return ledger.WeftTerminalOpen{}, err
 		}
-		c, err := s.readCatalog()
+		c, err := s.clientCatalog()
 		if err != nil {
 			return ledger.WeftTerminalOpen{}, err
 		}

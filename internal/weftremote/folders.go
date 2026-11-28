@@ -271,7 +271,7 @@ func (s *Service) handleFolders(w http.ResponseWriter, r *http.Request) {
 		}
 		dir = canonical
 	}
-	c, err := s.readCatalog()
+	c, err := s.clientCatalog()
 	if err != nil {
 		s.catalogError(w, err)
 		return
