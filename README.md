@@ -129,7 +129,8 @@ file or launchd plist:
     "segment_timeout_seconds": 21600,
     "repositories": {"shuttle": "/Users/Shared/weft/repos/shuttle"},
     "agent_users": ["weftagent1", "weftagent2", "weftagent3"],
-    "image_reader": {"origin": "https://folio.example.com", "keychain_item": "folio-image-reader-token"}
+    "image_reader": {"origin": "https://folio.example.com", "keychain_item": "folio-image-reader-token"},
+    "folio": {"origin": "https://folio.example.com", "keychain_item": "folio-agent-token"}
   }
 }
 ```
@@ -184,6 +185,15 @@ a rotation is the same command again with no restart; adding the block takes one
 `image_reader` is declared not served, and so is an item that is missing, does not answer
 within two seconds, or is not visible ASCII, with a reason that names the item. Tickets
 carry their `attachments` either way.
+
+`folio` (optional) is where each book's `book/v1` document is read (weft-service/v2
+§5.9): Folio's `origin`, held to the same shape as `image_reader`'s, and the
+login-Keychain generic password holding Folio's agent token, put there as above. Set
+both or neither. A book is an epic carrying `book_artifact` and `book_revision`; the
+daemon reads that revision's document once, on its watch of tk, and keeps it, since a
+Folio revision never changes. Unset, no document is read and every book is served with
+its tickets not yet placed. A book served with no document — the block unset, the
+document missing, refused or not `book/v1` — is named once in the host log with why.
 
 `release_root` (optional) is the directory weft's Studio builder writes its release
 to. When set, the service serves its regular files read-only at

@@ -42,7 +42,7 @@ func Resolve(start, scratch string) (string, error) {
 			return "", err
 		}
 		weft := filepath.Join(filepath.Dir(filepath.Dir(common)), "weft")
-		if err := extractCommitted(weft, scratch); err != nil {
+		if err := extractCommitted(weft, "HEAD:docs/service-v2", scratch); err != nil {
 			return "", err
 		}
 		dir = scratch
@@ -95,11 +95,29 @@ func Dir(t testing.TB, start string) string {
 	return dir
 }
 
-// extractCommitted writes HEAD:docs/service-v2 of the weft checkout into dst,
-// from the object store alone so neither the working tree nor the index is
-// read.
-func extractCommitted(weft, dst string) error {
-	out, err := gitOutput(weft, "archive", "--format=tar", "HEAD:docs/service-v2")
+// BookDir is warp's tests/fixtures/book-v1 — a book/v1 document, the tk rows
+// it was checked against and weft's state for them — as committed at HEAD of
+// the warp checkout beside the main checkout, extracted into a t.TempDir()
+// for the reason Resolve extracts weft's.
+func BookDir(t testing.TB, start string) string {
+	t.Helper()
+	common, err := git(start, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err == nil {
+		dir := t.TempDir()
+		warp := filepath.Join(filepath.Dir(filepath.Dir(common)), "warp")
+		if err = extractCommitted(warp, "HEAD:tests/fixtures/book-v1", dir); err == nil {
+			return dir
+		}
+	}
+	t.Fatalf("warp's book/v1 fixtures are required: %v", err)
+	return ""
+}
+
+// extractCommitted writes tree, a commit's directory, of the checkout into
+// dst, from the object store alone so neither the working tree nor the index
+// is read.
+func extractCommitted(repo, tree, dst string) error {
+	out, err := gitOutput(repo, "archive", "--format=tar", tree)
 	if err != nil {
 		return err
 	}
@@ -110,10 +128,10 @@ func extractCommitted(weft, dst string) error {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("read weft fixture archive: %w", err)
+			return fmt.Errorf("read fixture archive: %w", err)
 		}
 		if !filepath.IsLocal(hdr.Name) {
-			return fmt.Errorf("weft fixture archive entry %q escapes %s", hdr.Name, dst)
+			return fmt.Errorf("fixture archive entry %q escapes %s", hdr.Name, dst)
 		}
 		path := filepath.Join(dst, hdr.Name)
 		switch hdr.Typeflag {
@@ -127,14 +145,14 @@ func extractCommitted(weft, dst string) error {
 			}
 			body, err := io.ReadAll(tr)
 			if err != nil {
-				return fmt.Errorf("read weft fixture %s: %w", hdr.Name, err)
+				return fmt.Errorf("read fixture %s: %w", hdr.Name, err)
 			}
 			if err := os.WriteFile(path, body, 0o644); err != nil {
 				return err
 			}
 		case tar.TypeXGlobalHeader:
 		default:
-			return fmt.Errorf("weft fixture archive entry %q has unsupported type %q", hdr.Name, hdr.Typeflag)
+			return fmt.Errorf("fixture archive entry %q has unsupported type %q", hdr.Name, hdr.Typeflag)
 		}
 	}
 }

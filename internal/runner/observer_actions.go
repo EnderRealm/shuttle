@@ -40,7 +40,7 @@ const (
 // different note, so it is refused by the ticket itself. That refusal is the
 // once-per-ticket cap, durable in the file and replicated with it, rather than
 // a counter shuttle would have to keep in step.
-const observerReopenActionID = "observer-reopen"
+const observerReopenActionID = observercontract.ReopenActionID
 
 // observerReleaseActionID is the tk action id every observer release is
 // written under, fixed per ticket for the reason observerReopenActionID is: a
@@ -52,7 +52,7 @@ const observerReleaseActionID = "observer-release"
 // under, fixed per ticket for the reason observerReopenActionID is: a second
 // finish proposal carries a different note and is refused by the ticket's own
 // receipt, so a step is finished by an observer once.
-const observerFinishActionID = "observer-finish"
+const observerFinishActionID = observercontract.FinishActionID
 
 // relatedTitleTerms is the number of distinct query terms (relatedTicketTerms)
 // that must occur as whole words in an existing ticket's title for it to be

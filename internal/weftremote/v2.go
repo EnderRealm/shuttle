@@ -174,6 +174,11 @@ func (s *Service) serveV2(w http.ResponseWriter, r *http.Request, path string) {
 		s.handleTicketMark(w, r, m[1], m[2])
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/v2/tickets/"):
 		s.handleCatalogTicket(w, strings.TrimPrefix(path, "/v2/tickets/"))
+	case r.Method == http.MethodGet && path == "/v2/books":
+		s.handleBooks(w)
+	case r.Method == http.MethodGet && bookRoute.MatchString(path):
+		m := bookRoute.FindStringSubmatch(path)
+		s.handleBook(w, m[1], m[2])
 	case r.Method == http.MethodGet && path == "/v2/image-reader":
 		s.handleImageReader(w)
 	case r.Method == http.MethodGet && path == "/v2/runs":

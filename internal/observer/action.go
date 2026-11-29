@@ -22,6 +22,15 @@ const (
 	ActionTicketFinish  = "ticket-finish"
 )
 
+// The tk action ids an observer's reopen and finish are written under, fixed
+// per ticket: tk keeps one receipt per id, so a ticket is reopened, or a step
+// finished, by an observer once, and the receipt is how a reader of the
+// ticket tells the observer did it.
+const (
+	ReopenActionID = "observer-reopen"
+	FinishActionID = "observer-finish"
+)
+
 // maxTitleRunes bounds the title a ticket-open proposal carries. It becomes
 // the ticket's title verbatim, and tk does not check its shape.
 const maxTitleRunes = 120

@@ -77,8 +77,12 @@ type Service struct {
 	termMu  sync.Mutex
 	terms   map[string]*terminalSession
 	// printPassword is the test seam over keychain.PrintedPassword for the
-	// image-reader item; nil runs the real security.
+	// image-reader and Folio items; nil runs the real security.
 	printPassword func(item string) ([]byte, error)
+	// books are the book documents read from Folio, and folioClient the
+	// client that reads them; nil is one bounded by folioReadBound.
+	books       *bookDocuments
+	folioClient *http.Client
 }
 
 func New(cfg *config.Config, store *ledger.Store, token, home string, logger *log.Logger) (*Service, error) {
@@ -120,7 +124,7 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 	s := &Service{
 		cfg: cfg, store: store, token: token, tokenID: ledger.TokenID(token), hostID: hostID,
 		home: home, log: logger, catalogPoll: 5 * time.Second, prunePoll: time.Hour, started: time.Now(),
-		folders: newFolderHandles(), terms: map[string]*terminalSession{},
+		folders: newFolderHandles(), terms: map[string]*terminalSession{}, books: newBookDocuments(),
 	}
 	// Dispatch spawns segments through the supervisor, under the contract the
 	// worker probe found; each settled segment may free the slot and

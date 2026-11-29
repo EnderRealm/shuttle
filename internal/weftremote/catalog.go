@@ -65,17 +65,22 @@ type catalog struct {
 	trials   trialStores
 	// leftOut is every registered name outside v2ProjectID, sorted.
 	leftOut []string
-	// books is each open book's frontier by its epic's id, set once the read
-	// is recorded.
-	books map[string]*bookFrontier
+	// books is each open book by its epic's id, set once the read is
+	// recorded.
+	books map[string]*openBook
+	// readAt is when tk was read.
+	readAt time.Time
 }
 
-// bookFrontier is a book's frontier as recorded (§6.4): the rows and the
-// admissible subset its revision was raised on.
-type bookFrontier struct {
+// openBook is a book as recorded (§5.9, §6.4): its page and its frontier's
+// rows and admissible subset, which its revision was raised on.
+type openBook struct {
 	revision   int64
+	page       map[string]any
 	tickets    []map[string]any
 	admissible []string
+	// outside is every unresolved ticket outside the book a step waits on.
+	outside []string
 }
 
 // incompleteReadError is a tk read that may not hold every ticket there is.
@@ -109,7 +114,7 @@ func (s *Service) readCatalog() (*catalog, error) {
 		byNamespace[ns] = append(byNamespace[ns], t)
 	}
 	homes := homeDirectories()
-	c := &catalog{store: store, snap: snap, byName: map[string]*catalogProject{}, trials: trialStores{}}
+	c := &catalog{store: store, snap: snap, byName: map[string]*catalogProject{}, trials: trialStores{}, readAt: time.Now()}
 	for _, name := range cfg.Names() {
 		if !v2ProjectID.MatchString(name) {
 			c.leftOut = append(c.leftOut, name)
@@ -342,7 +347,7 @@ func (s *Service) recordCatalogTx(tx *ledger.WeftTx, c *catalog) error {
 			return err
 		}
 	}
-	return recordBooksTx(tx, c)
+	return s.recordBooksTx(tx, c)
 }
 
 // bookArtifactField is the extra field that makes an epic a book's: the Folio
@@ -363,34 +368,39 @@ func bookIssue(t *ticket.Ticket) string {
 	return ""
 }
 
-// recordBooksTx raises the revision of each open book whose frontier moved,
-// each ticket judged against the runs and entries tx holds after the rest of
-// the record, and keeps every book's frontier on the read at its revision.
-func recordBooksTx(tx *ledger.WeftTx, c *catalog) error {
+// recordBooksTx raises the revision of each open book whose page or frontier
+// moved, each ticket judged against the runs and entries tx holds after the
+// rest of the record, and keeps every book on the read at its revision. Its
+// document is the one the host already holds: nothing here reads Folio.
+func (s *Service) recordBooksTx(tx *ledger.WeftTx, c *catalog) error {
 	v := &catalogView{catalog: c, runs: map[string][]*ledger.WeftRun{}}
 	var err error
 	if v.entries, err = tx.PendingEntries(); err != nil {
 		return err
 	}
 	frontier := ticket.FrontierOf(c.store, c.store.ListFromSnapshot(c.snap))
-	c.books = map[string]*bookFrontier{}
-	digests := map[string]string{}
+	c.books = map[string]*openBook{}
 	for _, epic := range c.snap.Tickets {
 		if bookIssue(epic) != "" {
 			continue
 		}
-		tickets := c.epicFrontier(frontier, epic.ID)
-		for _, t := range tickets {
+		for _, t := range c.snap.Children(epic.ID) {
 			if v.runs[t.ID], err = tx.WeftRuns(t.ID); err != nil {
 				return err
 			}
 		}
-		b := &bookFrontier{}
+		tickets := c.epicFrontier(frontier, epic.ID)
+		b := &openBook{}
 		b.tickets, b.admissible = v.frontierRows(tickets)
-		if digests[epic.ID], err = bookDigest(b); err != nil {
+		b.page, b.outside = c.bookPage(epic, s.books.document(epic), tickets, v.runs)
+		c.books[epic.ID] = b
+	}
+	waitsOn(c, c.books)
+	digests := map[string]string{}
+	for epic, b := range c.books {
+		if digests[epic], err = bookDigest(b); err != nil {
 			return err
 		}
-		c.books[epic.ID] = b
 	}
 	revisions, err := tx.SyncBooks(digests)
 	if err != nil {
@@ -398,13 +408,15 @@ func recordBooksTx(tx *ledger.WeftTx, c *catalog) error {
 	}
 	for epic, b := range c.books {
 		b.revision = revisions[epic]
+		b.page["revision"], b.page["read_at"] = b.revision, formatTime(c.readAt)
 	}
 	return nil
 }
 
-// bookDigest is what a book's revision is raised on: its frontier's ticket
-// ids in order, each one's eligibility, and the admissible list.
-func bookDigest(b *bookFrontier) (string, error) {
+// bookDigest is what a book's revision is raised on: its page as joined, less
+// what moves with no change in what it is joined from, and its frontier's
+// ticket ids in order, each one's eligibility, and the admissible list.
+func bookDigest(b *openBook) (string, error) {
 	type row struct {
 		ID          any `json:"id"`
 		Eligibility any `json:"eligibility"`
@@ -413,7 +425,7 @@ func bookDigest(b *bookFrontier) (string, error) {
 	for _, t := range b.tickets {
 		rows = append(rows, row{ID: t["id"], Eligibility: t["eligibility"]})
 	}
-	doc, err := json.Marshal([]any{rows, b.admissible})
+	doc, err := json.Marshal([]any{rows, b.admissible, pageDigest(b.page)})
 	if err != nil {
 		return "", err
 	}
@@ -448,12 +460,15 @@ func (c *catalog) lookup(id string) *ticket.Ticket {
 	return t
 }
 
-// syncCatalog is one pass of the host watching tk.
+// syncCatalog is one pass of the host watching tk. It reads from Folio each
+// book document it does not hold yet before taking the lock, so the record,
+// and every record after it, joins the book with it.
 func (s *Service) syncCatalog() (*catalog, error) {
 	c, err := s.readCatalog()
 	if err != nil {
 		return nil, err
 	}
+	s.fetchBookDocuments(c)
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return c, s.recordCatalog(c)

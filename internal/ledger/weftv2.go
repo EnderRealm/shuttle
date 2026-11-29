@@ -280,15 +280,25 @@ func syncWeftCatalogTx(tx *sql.Tx, bindings map[string]WeftBinding, stamp string
 	return revisions, changed, nil
 }
 
-// SyncBooks records the frontier digest of each open book, keyed by its
-// epic, as this transaction reads it, and answers the revision each is at
-// (§6.4). A book seen for the first time is recorded at revision 0, and one
-// whose digest moved has its revision raised. A book missing from digests
-// keeps its row, so one that is reopened goes on from the revision it had
-// rather than repeating one a client may still hold.
+// SyncBooks records the digest of each open book, keyed by its epic, as this
+// transaction reads it — what the book is joined from and its epic frontier
+// (§5.9, §6.4) — and answers the revision each is at. A book seen for the
+// first time is recorded at revision 0, and one whose digest moved has its
+// revision raised; each recorded or raised book writes its book event in the
+// same transaction, in epic order, so a revision a read reports is one the
+// stream carries. A book missing from digests keeps its row, so one that is
+// reopened goes on from the revision it had rather than repeating one a
+// client may still hold.
 func (t *WeftTx) SyncBooks(digests map[string]string) (map[string]int64, error) {
 	revisions := make(map[string]int64, len(digests))
-	for epic, digest := range digests {
+	epics := make([]string, 0, len(digests))
+	for epic := range digests {
+		epics = append(epics, epic)
+	}
+	slices.Sort(epics)
+	stamp := t.Stamp()
+	for _, epic := range epics {
+		digest := digests[epic]
 		var revision int64
 		var prior string
 		err := t.tx.QueryRow(`SELECT revision,digest FROM weft_books WHERE epic=?`, epic).Scan(&revision, &prior)
@@ -298,13 +308,29 @@ func (t *WeftTx) SyncBooks(digests map[string]string) (map[string]int64, error) 
 		case err == nil && prior != digest:
 			revision++
 			_, err = t.tx.Exec(`UPDATE weft_books SET revision=?,digest=? WHERE epic=?`, revision, digest, epic)
+		case err == nil:
+			revisions[epic] = revision
+			continue
 		}
 		if err != nil {
 			return nil, err
 		}
 		revisions[epic] = revision
+		if err := appendWeftEventTx(t.tx, "", "book", stamp, func(seq int64) any {
+			return bookEventPayload{ContractVersion: WeftServiceVersion, Seq: seq, TS: stamp, Epic: epic, Revision: revision}
+		}); err != nil {
+			return nil, err
+		}
 	}
 	return revisions, nil
+}
+
+type bookEventPayload struct {
+	ContractVersion string `json:"contract_version"`
+	Seq             int64  `json:"seq"`
+	TS              string `json:"ts"`
+	Epic            string `json:"epic"`
+	Revision        int64  `json:"revision"`
 }
 
 func appendCatalogEventTx(tx *sql.Tx, project string, revision int64, stamp string) error {

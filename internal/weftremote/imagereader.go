@@ -42,7 +42,12 @@ func (s *Service) resolvedCapabilities() ([]capability, string) {
 // a byte outside visible ASCII is judged by its bytes and not by their hex. The
 // error, which discovery serves, names the item and never the value.
 func (s *Service) imageReaderToken() (string, error) {
-	item := s.cfg.Weft.ImageReader.KeychainItem
+	return s.keychainToken("weft.image_reader.keychain_item", s.cfg.Weft.ImageReader.KeychainItem)
+}
+
+// keychainToken reads the token the config key's Keychain item holds, as
+// imageReaderToken describes.
+func (s *Service) keychainToken(key, item string) (string, error) {
 	read := s.printPassword
 	if read == nil {
 		read = func(item string) ([]byte, error) {
@@ -57,10 +62,10 @@ func (s *Service) imageReaderToken() (string, error) {
 		token, err = keychain.ParsePassword(item, printed)
 	}
 	if err != nil {
-		return "", fmt.Errorf("weft.image_reader.keychain_item: %w", err)
+		return "", fmt.Errorf("%s: %w", key, err)
 	}
 	if !visibleASCII(token) {
-		return "", fmt.Errorf("weft.image_reader.keychain_item: keychain item %q: not a token of visible ASCII characters", item)
+		return "", fmt.Errorf("%s: keychain item %q: not a token of visible ASCII characters", key, item)
 	}
 	return token, nil
 }

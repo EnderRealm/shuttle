@@ -132,6 +132,10 @@ type Weft struct {
 	// ImageReader is where a ticket's pictures are (weft-service/v2 §5.6).
 	// Unset, the host does not serve image_reader.
 	ImageReader ImageReader `json:"image_reader,omitzero"`
+	// Folio is where each book's book/v1 document is read (weft-service/v2
+	// §5.9). Unset, no document is read and every book is served with its
+	// tickets not yet placed.
+	Folio Folio `json:"folio,omitzero"`
 }
 
 // Export is where `shuttle state export` copies the run state: an absolute
@@ -143,6 +147,13 @@ type Export struct {
 // ImageReader is Folio's origin and the Keychain item holding its image-reader
 // token, set together or not at all.
 type ImageReader struct {
+	Origin       string `json:"origin"`
+	KeychainItem string `json:"keychain_item"`
+}
+
+// Folio is Folio's origin and the Keychain item holding its agent token, set
+// together or not at all.
+type Folio struct {
 	Origin       string `json:"origin"`
 	KeychainItem string `json:"keychain_item"`
 }
@@ -287,6 +298,9 @@ func Parse(path string, data []byte) (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if err := validateImageReader(c.Weft.ImageReader); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := validateOrigin("weft.folio", c.Weft.Folio.Origin, c.Weft.Folio.KeychainItem); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if c.Export.Destination != "" && !filepath.IsAbs(c.Export.Destination) {
@@ -466,25 +480,32 @@ func validateRepositories(root string, repos map[string]string) error {
 	return nil
 }
 
-// imageReaderOrigin is an origin as weft-service/v2 §5.6 serves one, which
-// clients decode strictly.
-var imageReaderOrigin = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$`)
+// httpsOrigin is an origin as weft-service/v2 §5.6 serves one, which clients
+// decode strictly, and the shape every Folio origin the host is configured
+// with is held to: weft.image_reader's and weft.folio's.
+var httpsOrigin = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$`)
 
 // validateImageReader refuses an image reader with half of itself missing, and
 // an origin a client would refuse.
 func validateImageReader(r ImageReader) error {
-	if r == (ImageReader{}) {
+	return validateOrigin("weft.image_reader", r.Origin, r.KeychainItem)
+}
+
+// validateOrigin refuses the block at key with half of itself missing, and an
+// origin outside https://host or https://host:port.
+func validateOrigin(key, origin, item string) error {
+	if origin == "" && item == "" {
 		return nil
 	}
-	if r.Origin == "" {
-		return errors.New("weft.image_reader.origin: not set, and weft.image_reader.keychain_item is; set both or neither")
+	if origin == "" {
+		return fmt.Errorf("%[1]s.origin: not set, and %[1]s.keychain_item is; set both or neither", key)
 	}
-	if r.KeychainItem == "" {
-		return errors.New("weft.image_reader.keychain_item: not set, and weft.image_reader.origin is; set both or neither")
+	if item == "" {
+		return fmt.Errorf("%[1]s.keychain_item: not set, and %[1]s.origin is; set both or neither", key)
 	}
-	if !imageReaderOrigin.MatchString(r.Origin) {
+	if !httpsOrigin.MatchString(origin) {
 		// Not echoed: what is refused may carry a credential as its userinfo.
-		return errors.New("weft.image_reader.origin: not https://host or https://host:port, with no path, userinfo, query, fragment or trailing slash")
+		return fmt.Errorf("%s.origin: not https://host or https://host:port, with no path, userinfo, query, fragment or trailing slash", key)
 	}
 	return nil
 }

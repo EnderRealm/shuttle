@@ -471,6 +471,33 @@ func TestLoadRefusesAnImageReaderClientsWouldRefuse(t *testing.T) {
 	}
 }
 
+// weft.folio is set whole or not at all, its origin held as image_reader's is.
+func TestLoadFolioSetTogether(t *testing.T) {
+	folio := func(block string) string {
+		return strings.Replace(sampleConfig, `"segment_timeout_seconds": 21600,`,
+			`"segment_timeout_seconds": 21600, "folio": `+block+`,`, 1)
+	}
+	writeConfig(t, folio(`{"origin": "https://folio.example", "keychain_item": "folio-agent-token"}`))
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if want := (Folio{Origin: "https://folio.example", KeychainItem: "folio-agent-token"}); c.Weft.Folio != want {
+		t.Errorf("weft.folio = %+v", c.Weft.Folio)
+	}
+	for block, want := range map[string]string{
+		`{"origin": "https://folio.example"}`:                                            "weft.folio.keychain_item",
+		`{"keychain_item": "folio-agent-token"}`:                                         "weft.folio.origin",
+		`{"origin": "https://sekrit.example/api", "keychain_item": "folio-agent-token"}`: "weft.folio.origin",
+	} {
+		writeConfig(t, folio(block))
+		_, err := Load()
+		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "sekrit") {
+			t.Errorf("%s: Load = %v, want %s refused without the value", block, err, want)
+		}
+	}
+}
+
 // An alias of a shared tree is the tree: a symlink to it or to an ancestor,
 // and a case alias on a case-insensitive volume, are refused as its own
 // spelling is, while a sibling is not.
