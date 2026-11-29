@@ -371,7 +371,8 @@ func bookIssue(t *ticket.Ticket) string {
 // recordBooksTx raises the revision of each open book whose page or frontier
 // moved, each ticket judged against the runs and entries tx holds after the
 // rest of the record, and keeps every book on the read at its revision. Its
-// document is the one the host already holds: nothing here reads Folio.
+// document and notebook entries are the ones the host already holds: nothing
+// here reads Folio or a notebook.
 func (s *Service) recordBooksTx(tx *ledger.WeftTx, c *catalog) error {
 	v := &catalogView{catalog: c, runs: map[string][]*ledger.WeftRun{}}
 	var err error
@@ -379,6 +380,7 @@ func (s *Service) recordBooksTx(tx *ledger.WeftTx, c *catalog) error {
 		return err
 	}
 	frontier := ticket.FrontierOf(c.store, c.store.ListFromSnapshot(c.snap))
+	entries := s.notebooks.read()
 	c.books = map[string]*openBook{}
 	for _, epic := range c.snap.Tickets {
 		if bookIssue(epic) != "" {
@@ -392,7 +394,7 @@ func (s *Service) recordBooksTx(tx *ledger.WeftTx, c *catalog) error {
 		tickets := c.epicFrontier(frontier, epic.ID)
 		b := &openBook{}
 		b.tickets, b.admissible = v.frontierRows(tickets)
-		b.page, b.outside = c.bookPage(epic, s.books.document(epic), tickets, v.runs)
+		b.page, b.outside = c.bookPage(epic, s.books.document(epic), entries, tickets, v.runs)
 		c.books[epic.ID] = b
 	}
 	waitsOn(c, c.books)
@@ -461,14 +463,16 @@ func (c *catalog) lookup(id string) *ticket.Ticket {
 }
 
 // syncCatalog is one pass of the host watching tk. It reads from Folio each
-// book document it does not hold yet before taking the lock, so the record,
-// and every record after it, joins the book with it.
+// book document it does not hold yet, and every notebook the host holds,
+// before taking the lock, so the record, and every record after it, joins the
+// books with them.
 func (s *Service) syncCatalog() (*catalog, error) {
 	c, err := s.readCatalog()
 	if err != nil {
 		return nil, err
 	}
 	s.fetchBookDocuments(c)
+	s.readNotebooks(c.readAt)
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return c, s.recordCatalog(c)

@@ -434,11 +434,11 @@ func runningRow(id string, run *ledger.WeftRun) map[string]any {
 }
 
 // bookPage is the book of the epic as §5.9 serves it, joined from this read
-// of tk, the runs of the epic's tickets and the book's document, nil where
-// the host holds none. It carries neither revision, read_at nor waits_on,
-// which the record sets; outside is every unresolved ticket outside the book
-// that a step waits on.
-func (c *catalog) bookPage(epic *ticket.Ticket, doc *bookDocument, frontier []*ticket.Ticket,
+// of tk, the runs of the epic's tickets, the book's document, nil where the
+// host holds none, and the entries of the notebooks it holds. It carries
+// neither revision, read_at nor waits_on, which the record sets; outside is
+// every unresolved ticket outside the book that a step waits on.
+func (c *catalog) bookPage(epic *ticket.Ticket, doc *bookDocument, entries []*heldEntry, frontier []*ticket.Ticket,
 	runs map[string][]*ledger.WeftRun) (page map[string]any, outside []string) {
 	children := c.snap.Children(epic.ID)
 	member := map[string]*ticket.Ticket{}
@@ -467,7 +467,8 @@ func (c *catalog) bookPage(epic *ticket.Ticket, doc *bookDocument, frontier []*t
 	name, blurb := epic.Title, epic.Title
 	var steps []*bookStep
 	stepOf := map[string]*bookStep{}
-	phases, exitCriteria := []map[string]any{}, []map[string]any{}
+	phases := []map[string]any{}
+	var criteria []string
 	if doc != nil {
 		name, blurb = cmp.Or(doc.Name, doc.Title), doc.Blurb
 		for _, phase := range doc.Phases {
@@ -500,10 +501,9 @@ func (c *catalog) bookPage(epic *ticket.Ticket, doc *bookDocument, frontier []*t
 				"name": phase.Name, "goal": phase.Goal, "state": state, "done": done, "total": len(ids), "steps": ids,
 			})
 		}
-		for _, criterion := range doc.ExitCriteria {
-			exitCriteria = append(exitCriteria, map[string]any{"criterion": criterion, "entry": nil, "outcome": nil, "read": nil})
-		}
+		criteria = doc.ExitCriteria
 	}
+	stepEntry, observed, exitCriteria, reading := bookObserved(epic.ID, steps, criteria, entries)
 
 	progress := map[string]int{"done": 0, "testing": 0, "running": 0, "needs_you": 0, "ready": 0, "waiting": 0, "total": len(steps)}
 	projects := []string{}
@@ -543,7 +543,7 @@ func (c *catalog) bookPage(epic *ticket.Ticket, doc *bookDocument, frontier []*t
 				unblocks = append(unblocks, y.id)
 			}
 		}
-		var run, machine any
+		var run, machine, entry any
 		how, commands := []string{}, []string{}
 		if x.kind == kindCode {
 			if x.run != nil {
@@ -555,13 +555,16 @@ func (c *catalog) bookPage(epic *ticket.Ticket, doc *bookDocument, frontier []*t
 				machine = m
 			}
 		}
+		if id, ok := stepEntry[x.id]; ok {
+			entry = id
+		}
 		if x.state == stepRunning {
 			running = append(running, runningRow(x.id, x.run))
 		}
 		served = append(served, map[string]any{
 			"id": x.id, "ticket": x.t.ID, "project": ns, "title": x.t.Title, "kind": x.kind, "state": x.state,
 			"since": x.since, "updated": formatTime(x.t.Updated), "run": run, "waits": waits,
-			"waits_outside": waitsOutside, "unblocks": unblocks, "entry": nil, "finished_by": finishedBy(x),
+			"waits_outside": waitsOutside, "unblocks": unblocks, "entry": entry, "finished_by": finishedBy(x),
 			"how": how, "commands": commands, "machine": machine,
 		})
 	}
@@ -634,10 +637,8 @@ func (c *catalog) bookPage(epic *ticket.Ticket, doc *bookDocument, frontier []*t
 
 	return map[string]any{
 		"epic": epic.ID, "name": name, "blurb": blurb, "projects": projects, "progress": progress,
-		"needs_you": needsYou, "reading": nil, "phases": phases, "steps": served, "running": running,
-		"frontier": cards, "not_placed": notPlaced,
-		"observed":      map[string]any{"on_event": []any{}, "finished": []any{}, "effect": []any{}},
-		"exit_criteria": exitCriteria,
+		"needs_you": needsYou, "reading": reading, "phases": phases, "steps": served, "running": running,
+		"frontier": cards, "not_placed": notPlaced, "observed": observed, "exit_criteria": exitCriteria,
 	}, outside
 }
 

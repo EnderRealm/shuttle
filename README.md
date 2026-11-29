@@ -194,6 +194,12 @@ daemon reads that revision's document once, on its watch of tk, and keeps it, si
 Folio revision never changes. Unset, no document is read and every book is served with
 its tickets not yet placed. A book served with no document — the block unset, the
 document missing, refused or not `book/v1` — is named once in the host log with why.
+On the same watch the daemon reads every notebook a `held_notebook` observer
+registration names, and joins each book with the entries whose ticket is one of its
+steps or its epic: the Observed groups, each exit criterion's question (asked of the
+epic in the criterion's exact words), and the observer's latest reading of the epic's
+other questions as Where we are. A notebook that cannot be read is named once in the
+host log, and the books are served without it.
 
 `release_root` (optional) is the directory weft's Studio builder writes its release
 to. When set, the service serves its regular files read-only at

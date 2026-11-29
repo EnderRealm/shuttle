@@ -21,6 +21,7 @@ import (
 
 	"github.com/EnderRealm/ticket/v8/pkg/ticket"
 
+	"shuttle/internal/agentdef"
 	"shuttle/internal/config"
 	"shuttle/internal/ledger"
 )
@@ -83,6 +84,11 @@ type Service struct {
 	// client that reads them; nil is one bounded by folioReadBound.
 	books       *bookDocuments
 	folioClient *http.Client
+	// notebooks are the held notebooks' entries the books are joined with,
+	// and agents the scheduler's definitions, which say when each observer
+	// next looks.
+	notebooks *bookNotebooks
+	agents    []*agentdef.Definition
 }
 
 func New(cfg *config.Config, store *ledger.Store, token, home string, logger *log.Logger) (*Service, error) {
@@ -125,6 +131,7 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 		cfg: cfg, store: store, token: token, tokenID: ledger.TokenID(token), hostID: hostID,
 		home: home, log: logger, catalogPoll: 5 * time.Second, prunePoll: time.Hour, started: time.Now(),
 		folders: newFolderHandles(), terms: map[string]*terminalSession{}, books: newBookDocuments(),
+		notebooks: newBookNotebooks(),
 	}
 	// Dispatch spawns segments through the supervisor, under the contract the
 	// worker probe found; each settled segment may free the slot and

@@ -115,6 +115,27 @@ func Due(def *agentdef.Definition, last, now time.Time) ([]time.Time, error) {
 	return due, nil
 }
 
+// Next is the definition's first slot after now across its triggers: the
+// canonical instant the slot is recorded at, before jitter delays its fire.
+// It is the zero time where no trigger has one.
+func Next(def *agentdef.Definition, now time.Time) (time.Time, error) {
+	var next time.Time
+	for i, t := range def.Manifest.Triggers {
+		loc, err := time.LoadLocation(t.Timezone)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("%s: triggers[%d].timezone: %w", def.Dir, i, err)
+		}
+		sched, err := agentdef.ParseCron(t.Expression)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("%s: triggers[%d].expression: %w", def.Dir, i, err)
+		}
+		if at := sched.Next(now.In(loc)); !at.IsZero() && (next.IsZero() || at.Before(next)) {
+			next = at
+		}
+	}
+	return next, nil
+}
+
 // ManualSlot resolves `shuttle run --slot 2026-09-01` to the earliest slot
 // falling on that local day, across the definition's triggers. A day with no
 // slot — a spring-forward 02:30 is exactly that — is an error rather than a run
