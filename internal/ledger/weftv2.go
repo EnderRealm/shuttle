@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"os"
@@ -277,6 +278,33 @@ func syncWeftCatalogTx(tx *sql.Tx, bindings map[string]WeftBinding, stamp string
 		}
 	}
 	return revisions, changed, nil
+}
+
+// SyncBooks records the frontier digest of each open book, keyed by its
+// epic, as this transaction reads it, and answers the revision each is at
+// (§6.4). A book seen for the first time is recorded at revision 0, and one
+// whose digest moved has its revision raised. A book missing from digests
+// keeps its row, so one that is reopened goes on from the revision it had
+// rather than repeating one a client may still hold.
+func (t *WeftTx) SyncBooks(digests map[string]string) (map[string]int64, error) {
+	revisions := make(map[string]int64, len(digests))
+	for epic, digest := range digests {
+		var revision int64
+		var prior string
+		err := t.tx.QueryRow(`SELECT revision,digest FROM weft_books WHERE epic=?`, epic).Scan(&revision, &prior)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			_, err = t.tx.Exec(`INSERT INTO weft_books(epic,revision,digest) VALUES(?,0,?)`, epic, digest)
+		case err == nil && prior != digest:
+			revision++
+			_, err = t.tx.Exec(`UPDATE weft_books SET revision=?,digest=? WHERE epic=?`, revision, digest, epic)
+		}
+		if err != nil {
+			return nil, err
+		}
+		revisions[epic] = revision
+	}
+	return revisions, nil
 }
 
 func appendCatalogEventTx(tx *sql.Tx, project string, revision int64, stamp string) error {

@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/EnderRealm/ticket/v8/pkg/ticket"
+
 	"shuttle/internal/ledger"
 	"shuttle/internal/sandbox"
 )
@@ -585,15 +587,49 @@ func (s *Service) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleFrontier is the frontier preview (§6.4).
-func (s *Service) handleFrontier(w http.ResponseWriter, project string) {
-	if project == "" {
-		s.v2Error(w, http.StatusBadRequest, "malformed", "GET /v2/frontier requires ?project=")
+// frontierForm is why a frontier request names neither or both of a project
+// and an epic, or "" where it names exactly one (§6.4).
+func frontierForm(project, epic string) string {
+	switch {
+	case project != "" && epic != "":
+		return "a frontier names a project or an epic, exactly one: this one names both"
+	case project == "" && epic == "":
+		return "a frontier names a project or an epic, exactly one: this one names neither"
+	}
+	return ""
+}
+
+// noBook is the book_not_found message for an epic no open book has.
+func (s *Service) noBook(c *catalog, epic string) string {
+	t, ok := c.snap.Get(epic)
+	if !ok {
+		return fmt.Sprintf("no open book has the epic %s: it is not a ticket on host %s", epic, s.hostID)
+	}
+	return fmt.Sprintf("no open book has the epic %s: %s", epic, bookIssue(t))
+}
+
+// handleFrontier is the frontier preview of a project or of a book's epic
+// (§6.4).
+func (s *Service) handleFrontier(w http.ResponseWriter, project, epic string) {
+	if message := frontierForm(project, epic); message != "" {
+		s.v2Error(w, http.StatusBadRequest, "malformed", message)
 		return
 	}
 	v, err := s.readCatalogView()
 	if err != nil {
 		s.catalogError(w, err)
+		return
+	}
+	if epic != "" {
+		b := v.books[epic]
+		if b == nil {
+			s.v2Error(w, http.StatusNotFound, "book_not_found", s.noBook(v.catalog, epic))
+			return
+		}
+		s.read(w, v.asOf, map[string]any{"frontier": map[string]any{
+			"epic": epic, "revision": b.revision, "tickets": b.tickets,
+			"admissible": b.admissible, "capacity": v.capacity.Resource(),
+		}})
 		return
 	}
 	p := v.byName[project]
@@ -609,59 +645,96 @@ func (s *Service) handleFrontier(w http.ResponseWriter, project string) {
 }
 
 // handleFrontierSubmit admits a confirmed frontier: only the admissible list
-// the project shows now, at the revision the preview was computed at.
+// the project or the book shows now, at the revision the preview was computed
+// at.
 func (s *Service) handleFrontierSubmit(w http.ResponseWriter, r *http.Request) {
 	s.mutateV2(w, r, func(body []byte, key string) (v2Commit, error) {
 		var req struct {
 			ContractVersion string   `json:"contract_version"`
 			Project         string   `json:"project"`
-			CatalogRevision int64    `json:"catalog_revision"`
+			CatalogRevision *int64   `json:"catalog_revision"`
+			Epic            string   `json:"epic"`
+			Revision        *int64   `json:"revision"`
 			Tickets         []string `json:"tickets"`
 		}
-		if err := decodeV2(body, &req, "project", "catalog_revision", "tickets"); err != nil {
+		if err := decodeV2(body, &req, "tickets"); err != nil {
 			return refusedBy(err), nil
+		}
+		if message := frontierForm(req.Project, req.Epic); message != "" {
+			return refused("malformed", "%s", message), nil
+		}
+		switch {
+		case req.Project != "" && req.CatalogRevision == nil:
+			return refused("malformed", "the body has no catalog_revision"), nil
+		case req.Epic != "" && req.Revision == nil:
+			return refused("malformed", "the body has no revision"), nil
 		}
 		v, err := s.readCatalogView()
 		if err != nil {
 			return nil, err
+		}
+		if req.Epic != "" {
+			b := v.books[req.Epic]
+			if b == nil {
+				return refused("book_not_found", "%s", s.noBook(v.catalog, req.Epic)), nil
+			}
+			if *req.Revision != b.revision {
+				return refused("revision_conflict", "the book of %s is at revision %d, not %d: preview its frontier again",
+					req.Epic, b.revision, *req.Revision), nil
+			}
+			if !slices.Equal(req.Tickets, b.admissible) {
+				return refused("revision_conflict", "the book of %s at revision %d admits [%s] and the confirmation named [%s]: preview its frontier again",
+					req.Epic, b.revision, strings.Join(b.admissible, ", "), strings.Join(req.Tickets, ", ")), nil
+			}
+			return s.admitFrontier(v.catalog, req.Epic, b.admissible, key), nil
 		}
 		p := v.byName[req.Project]
 		if p == nil {
 			return refused("project_not_found", "%s is not registered on host %s", req.Project, s.hostID), nil
 		}
 		_, admissible := v.frontier(p)
-		if req.CatalogRevision != p.Revision {
+		if *req.CatalogRevision != p.Revision {
 			return refused("revision_conflict", "the frontier of %s is at catalog revision %d and the confirmation was for %d. Preview again and confirm what is shown",
-				p.Name, p.Revision, req.CatalogRevision), nil
+				p.Name, p.Revision, *req.CatalogRevision), nil
 		}
 		if !slices.Equal(req.Tickets, admissible) {
 			return refused("revision_conflict", "the frontier of %s at catalog revision %d admits [%s] and the confirmation named [%s]. Preview again and confirm what is shown",
 				p.Name, p.Revision, strings.Join(admissible, ", "), strings.Join(req.Tickets, ", ")), nil
 		}
-		return func(tx *ledger.WeftTx) (v2Outcome, error) {
-			items := make([]ledger.WeftAdmission, 0, len(admissible))
-			for _, id := range admissible {
-				a := s.admission(key)
-				a.Ticket, a.Project, a.RepositoryID, a.Repository = id, p.Name, p.RepositoryID, p.Repository
-				items = append(items, a)
-			}
-			selection, entries, err := tx.AdmitFrontier(p.Name, items)
-			if err != nil {
-				return v2Outcome{}, err
-			}
-			if err := tx.Dispatch(s.dispatchConfig(v.catalog)); err != nil {
-				return v2Outcome{}, err
-			}
-			listed := make([]map[string]any, 0, len(entries))
-			for _, e := range entries {
-				if e, err = tx.Entry(e.ID); err != nil {
-					return v2Outcome{}, err
-				}
-				listed = append(listed, e.Resource())
-			}
-			return v2Outcome{status: http.StatusAccepted, fields: map[string]any{"selection_id": selection, "entries": listed}}, nil
-		}, nil
+		return s.admitFrontier(v.catalog, p.Name, admissible, key), nil
 	})
+}
+
+// admitFrontier is the commit of a confirmed frontier of, a project or an
+// epic: one frontier entry per admissible ticket under one selection, each
+// bound to its own project's repository, then dispatch, so tickets that share
+// a repository wait behind its holder.
+func (s *Service) admitFrontier(c *catalog, of string, admissible []string, key string) v2Commit {
+	return func(tx *ledger.WeftTx) (v2Outcome, error) {
+		items := make([]ledger.WeftAdmission, 0, len(admissible))
+		for _, id := range admissible {
+			ns, _ := ticket.ParseNamespacedID(id)
+			p := c.byName[ns]
+			a := s.admission(key)
+			a.Ticket, a.Project, a.RepositoryID, a.Repository = id, p.Name, p.RepositoryID, p.Repository
+			items = append(items, a)
+		}
+		selection, entries, err := tx.AdmitFrontier(of, items)
+		if err != nil {
+			return v2Outcome{}, err
+		}
+		if err := tx.Dispatch(s.dispatchConfig(c)); err != nil {
+			return v2Outcome{}, err
+		}
+		listed := make([]map[string]any, 0, len(entries))
+		for _, e := range entries {
+			if e, err = tx.Entry(e.ID); err != nil {
+				return v2Outcome{}, err
+			}
+			listed = append(listed, e.Resource())
+		}
+		return v2Outcome{status: http.StatusAccepted, fields: map[string]any{"selection_id": selection, "entries": listed}}, nil
+	}
 }
 
 func queueResource(q *ledger.WeftQueue) map[string]any {

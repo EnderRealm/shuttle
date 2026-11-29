@@ -190,7 +190,7 @@ func (s *Service) serveV2(w http.ResponseWriter, r *http.Request, path string) {
 	case r.Method == http.MethodPost && path == "/v2/launches":
 		s.handleLaunch(w, r)
 	case r.Method == http.MethodGet && path == "/v2/frontier":
-		s.handleFrontier(w, r.URL.Query().Get("project"))
+		s.handleFrontier(w, r.URL.Query().Get("project"), r.URL.Query().Get("epic"))
 	case r.Method == http.MethodPost && path == "/v2/frontier":
 		s.handleFrontierSubmit(w, r)
 	case r.Method == http.MethodGet && path == "/v2/queue":

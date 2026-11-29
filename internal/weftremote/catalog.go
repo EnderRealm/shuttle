@@ -3,6 +3,7 @@ package weftremote
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -64,6 +65,17 @@ type catalog struct {
 	trials   trialStores
 	// leftOut is every registered name outside v2ProjectID, sorted.
 	leftOut []string
+	// books is each open book's frontier by its epic's id, set once the read
+	// is recorded.
+	books map[string]*bookFrontier
+}
+
+// bookFrontier is a book's frontier as recorded (§6.4): the rows and the
+// admissible subset its revision was raised on.
+type bookFrontier struct {
+	revision   int64
+	tickets    []map[string]any
+	admissible []string
 }
 
 // incompleteReadError is a tk read that may not hold every ticket there is.
@@ -318,17 +330,95 @@ func (s *Service) recordCatalogTx(tx *ledger.WeftTx, c *catalog) error {
 	for _, p := range c.projects {
 		p.Revision = revisions[p.Name]
 	}
-	if len(changed) == 0 {
-		return nil
+	if len(changed) > 0 {
+		d := s.dispatchConfig(c)
+		if err := tx.RevalidateEntries(changed, d); err != nil {
+			return err
+		}
+		if err := tx.EndFinishedParked(changed, c.finished, c.trials.finished); err != nil {
+			return err
+		}
+		if err := tx.CleanFinished(changed, d); err != nil {
+			return err
+		}
 	}
-	d := s.dispatchConfig(c)
-	if err := tx.RevalidateEntries(changed, d); err != nil {
+	return recordBooksTx(tx, c)
+}
+
+// bookArtifactField is the extra field that makes an epic a book's: the Folio
+// artifact its page is published as.
+const bookArtifactField = "book_artifact"
+
+// bookIssue is why t is the epic of no open book, or "" where it is one: an
+// epic carrying book_artifact that is neither done nor closed.
+func bookIssue(t *ticket.Ticket) string {
+	switch {
+	case t.Type != ticket.TypeEpic:
+		return "it is a " + string(t.Type) + ", not an epic"
+	case t.Status == ticket.StatusDone || t.Status == ticket.StatusClosed:
+		return "its epic is " + string(t.Status)
+	case strings.TrimSpace(t.Extra[bookArtifactField]) == "":
+		return "its epic carries no " + bookArtifactField
+	}
+	return ""
+}
+
+// recordBooksTx raises the revision of each open book whose frontier moved,
+// each ticket judged against the runs and entries tx holds after the rest of
+// the record, and keeps every book's frontier on the read at its revision.
+func recordBooksTx(tx *ledger.WeftTx, c *catalog) error {
+	v := &catalogView{catalog: c, runs: map[string][]*ledger.WeftRun{}}
+	var err error
+	if v.entries, err = tx.PendingEntries(); err != nil {
 		return err
 	}
-	if err := tx.EndFinishedParked(changed, c.finished, c.trials.finished); err != nil {
+	frontier := ticket.FrontierOf(c.store, c.store.ListFromSnapshot(c.snap))
+	c.books = map[string]*bookFrontier{}
+	digests := map[string]string{}
+	for _, epic := range c.snap.Tickets {
+		if bookIssue(epic) != "" {
+			continue
+		}
+		tickets := c.epicFrontier(frontier, epic.ID)
+		for _, t := range tickets {
+			if v.runs[t.ID], err = tx.WeftRuns(t.ID); err != nil {
+				return err
+			}
+		}
+		b := &bookFrontier{}
+		b.tickets, b.admissible = v.frontierRows(tickets)
+		if digests[epic.ID], err = bookDigest(b); err != nil {
+			return err
+		}
+		c.books[epic.ID] = b
+	}
+	revisions, err := tx.SyncBooks(digests)
+	if err != nil {
 		return err
 	}
-	return tx.CleanFinished(changed, d)
+	for epic, b := range c.books {
+		b.revision = revisions[epic]
+	}
+	return nil
+}
+
+// bookDigest is what a book's revision is raised on: its frontier's ticket
+// ids in order, each one's eligibility, and the admissible list.
+func bookDigest(b *bookFrontier) (string, error) {
+	type row struct {
+		ID          any `json:"id"`
+		Eligibility any `json:"eligibility"`
+	}
+	rows := make([]row, 0, len(b.tickets))
+	for _, t := range b.tickets {
+		rows = append(rows, row{ID: t["id"], Eligibility: t["eligibility"]})
+	}
+	doc, err := json.Marshal([]any{rows, b.admissible})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(doc)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // finished is §6.8's trigger as this read has it: the ticket testing, done or
@@ -704,9 +794,35 @@ func (v *catalogView) frontier(p *catalogProject) ([]map[string]any, []string) {
 		}
 	}
 	ticket.SortByPriorityID(mine)
+	return v.frontierRows(mine)
+}
+
+// epicFrontier is tk's frontier with the epic as parent, across namespaces,
+// in tk's order — what `tk frontier --parent` lists — narrowed from frontier,
+// the whole store's. A ticket of a namespace the catalog does not serve is
+// left out: it names no repository a run could start in.
+func (c *catalog) epicFrontier(frontier []*ticket.Ticket, epic string) []*ticket.Ticket {
+	member := map[string]bool{}
+	for _, child := range c.snap.Children(epic) {
+		member[child.ID] = true
+	}
+	var mine []*ticket.Ticket
+	for _, t := range frontier {
+		if ns, _ := ticket.ParseNamespacedID(t.ID); member[t.ID] && c.byName[ns] != nil {
+			mine = append(mine, t)
+		}
+	}
+	ticket.SortByPriorityID(mine)
+	return mine
+}
+
+// frontierRows is each frontier ticket as the preview lists it, with its
+// eligibility, and the admissible subset in the same order.
+func (v *catalogView) frontierRows(tickets []*ticket.Ticket) ([]map[string]any, []string) {
 	rows, admissible := []map[string]any{}, []string{}
-	for _, t := range mine {
-		row := v.ticketRow(p, t)
+	for _, t := range tickets {
+		ns, _ := ticket.ParseNamespacedID(t.ID)
+		row := v.ticketRow(v.byName[ns], t)
 		rows = append(rows, map[string]any{"id": t.ID, "title": t.Title, "eligibility": row["eligibility"]})
 		if row["eligibility"].(map[string]any)["state"] == "eligible" {
 			admissible = append(admissible, t.ID)

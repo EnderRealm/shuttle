@@ -686,9 +686,11 @@ func (t *WeftTx) Admit(a WeftAdmission) (*WeftEntry, error) {
 }
 
 // AdmitFrontier admits a confirmed frontier selection (§6.4): one frontier
-// entry per ticket under one selection_id. A ticket the guard refuses means
-// the frontier moved since the preview, and the whole selection is refused.
-func (t *WeftTx) AdmitFrontier(project string, items []WeftAdmission) (string, []*WeftEntry, error) {
+// entry per ticket under one selection_id, each with its own project and
+// binding, so a book's selection spans repositories. of names the project or
+// epic whose frontier it is. A ticket the guard refuses means the frontier
+// moved since the preview, and the whole selection is refused.
+func (t *WeftTx) AdmitFrontier(of string, items []WeftAdmission) (string, []*WeftEntry, error) {
 	selection, err := newRemoteID("fs", t.store.now())
 	if err != nil {
 		return "", nil, err
@@ -700,7 +702,7 @@ func (t *WeftTx) AdmitFrontier(project string, items []WeftAdmission) (string, [
 		var refusal *WeftRefusal
 		if errors.As(err, &refusal) {
 			return "", nil, refuse("revision_conflict", "the frontier of %s changed since the preview: %s. Preview again and confirm what is shown",
-				project, refusal.Message)
+				of, refusal.Message)
 		}
 		if err != nil {
 			return "", nil, err

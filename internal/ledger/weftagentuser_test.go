@@ -341,7 +341,7 @@ func TestSchemaSevenMigratesToEight(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := claimVisible(t, s, "demo/migrated-0008")
-	for _, stmt := range []string{`ALTER TABLE weft_segments DROP COLUMN agent_uid`, `ALTER TABLE weft_segments DROP COLUMN agent_user`,
+	for _, stmt := range []string{`DROP TABLE weft_books`, `ALTER TABLE weft_segments DROP COLUMN agent_uid`, `ALTER TABLE weft_segments DROP COLUMN agent_user`,
 		`ALTER TABLE weft_runs DROP COLUMN host_cleanup_hold`,
 		`ALTER TABLE weft_entries DROP COLUMN dismissed`,
 		`ALTER TABLE weft_questions DROP COLUMN questions`, `ALTER TABLE weft_answers DROP COLUMN answers`,
@@ -356,7 +356,7 @@ func TestSchemaSevenMigratesToEight(t *testing.T) {
 	}
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "12" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "13" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	got, err := s.GetWeftRun(run.ID)
@@ -386,7 +386,7 @@ func TestSchemaElevenMigratesToTwelve(t *testing.T) {
 	s = reopenAtEleven(t, s, path)
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "12" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "13" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	got, err := s.GetWeftRun(run.ID)
@@ -402,7 +402,7 @@ func TestSchemaElevenMigratesToTwelve(t *testing.T) {
 // binary wrote, and reopens it, which migrates it to 12.
 func reopenAtEleven(t *testing.T, s *Store, path string) *Store {
 	t.Helper()
-	for _, stmt := range []string{`ALTER TABLE weft_segments DROP COLUMN agent_uid`,
+	for _, stmt := range []string{`DROP TABLE weft_books`, `ALTER TABLE weft_segments DROP COLUMN agent_uid`,
 		`UPDATE schema_meta SET value='11' WHERE key='schema_version'`} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			t.Fatal(err)

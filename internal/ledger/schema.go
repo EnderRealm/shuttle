@@ -20,7 +20,9 @@ package ledger
 // schemaVersion 10: whether each queue entry was dismissed (weft-service/v2 §6.3).
 // schemaVersion 11: structured questions and answers (weft-service/v2 §6.5).
 // schemaVersion 12: the uid each hosted pipeline segment's agent user resolved to.
-const schemaVersion = 12
+// schemaVersion 13: each book's revision and the frontier digest it was last
+// raised on (weft-service/v2 §6.4).
+const schemaVersion = 13
 
 // schemaSQL is the schema-2 DDL: §6 plus weft-remote/v1. IF NOT EXISTS
 // throughout because migrate applies it to a fresh database and to a schema-2
@@ -382,6 +384,16 @@ ALTER TABLE weft_answers ADD COLUMN answers TEXT;
 // BackfillWeftAgentUIDs resolves its name.
 const weftAgentUIDSQL = `
 ALTER TABLE weft_segments ADD COLUMN agent_uid INTEGER;
+`
+
+// weftBooksSQL is schema 13: weft_books, the host's record of each book's
+// revision and the digest of the book's epic frontier it was last raised on
+// (§6.4). A book is keyed by its epic's qualified id, which may be in any
+// namespace, Root's included.
+const weftBooksSQL = `
+CREATE TABLE weft_books (
+  epic TEXT PRIMARY KEY, revision INTEGER NOT NULL, digest TEXT NOT NULL
+);
 `
 
 // weftAgentUIDBackfillKey is the schema_meta row the migration to schema 12

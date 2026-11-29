@@ -246,7 +246,7 @@ func TestOpenMigratesSchemaSixToSeven(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := claimVisible(t, s, "demo/migrated-0001")
-	for _, stmt := range []string{`ALTER TABLE weft_catalog DROP COLUMN host_digest`,
+	for _, stmt := range []string{`DROP TABLE weft_books`, `ALTER TABLE weft_catalog DROP COLUMN host_digest`,
 		`ALTER TABLE weft_segments DROP COLUMN agent_uid`, `ALTER TABLE weft_segments DROP COLUMN agent_user`,
 		`ALTER TABLE weft_runs DROP COLUMN host_cleanup_hold`,
 		`ALTER TABLE weft_entries DROP COLUMN dismissed`,
@@ -268,7 +268,7 @@ func TestOpenMigratesSchemaSixToSeven(t *testing.T) {
 	defer s.Close()
 	var version string
 	var digest sql.NullString
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "12" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "13" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	if err := s.db.QueryRow(`SELECT host_digest FROM weft_catalog WHERE project='demo'`).Scan(&digest); err != nil || !digest.Valid {
@@ -280,4 +280,43 @@ func TestOpenMigratesSchemaSixToSeven(t *testing.T) {
 	catalogStep(t, s, "demo", "running after the upgrade", true, func() error {
 		return s.RecordWeftHello(run.ID, 1, "20261026T043913Z-00000001", "base", "criteria")
 	})
+}
+
+// A ledger stamped 12 gains weft_books, and a book's revision is recorded at
+// 0, held while its digest is unchanged and raised once it moves.
+func TestSchemaTwelveMigratesToThirteen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runs.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{`DROP TABLE weft_books`, `UPDATE schema_meta SET value='12' WHERE key='schema_version'`} {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatalf("migrate 12 to 13: %v", err)
+	}
+	defer s.Close()
+	var version string
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "13" {
+		t.Fatalf("version = %q %v", version, err)
+	}
+	for _, step := range []struct {
+		digest string
+		want   int64
+	}{{"a", 0}, {"a", 0}, {"b", 1}} {
+		var got map[string]int64
+		if err := s.WeftTx(func(tx *WeftTx) error {
+			got, err = tx.SyncBooks(map[string]string{"demo/book-0001": step.digest})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got["demo/book-0001"] != step.want {
+			t.Fatalf("digest %s: revision %d, want %d", step.digest, got["demo/book-0001"], step.want)
+		}
+	}
 }

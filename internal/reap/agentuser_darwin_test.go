@@ -487,7 +487,7 @@ func schemaElevenAgentRow(t *testing.T) (*ledger.Store, *ledger.WeftRun, int, *f
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range []string{`ALTER TABLE weft_segments DROP COLUMN agent_uid`,
+	for _, stmt := range []string{`DROP TABLE weft_books`, `ALTER TABLE weft_segments DROP COLUMN agent_uid`,
 		`UPDATE schema_meta SET value='11' WHERE key='schema_version'`} {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatal(err)
