@@ -194,6 +194,10 @@ daemon reads that revision's document once, on its watch of tk, and keeps it, si
 Folio revision never changes. Unset, no document is read and every book is served with
 its tickets not yet placed. A book served with no document — the block unset, the
 document missing, refused or not `book/v1` — is named once in the host log with why.
+Each time a book with its document changes revision, the daemon pushes it, as
+`GET /v2/books/{project}/{slug}` serves it, to its artifact's live state in Folio with the
+same token, outside every lock; a push Folio cannot take is retried every 15 seconds, one
+it refuses waits for the book's next change, and each is named in the host log.
 On the same watch the daemon reads every notebook a `held_notebook` observer
 registration names, and joins each book with the entries whose ticket is one of its
 steps or its epic: the Observed groups, each exit criterion's question (asked of the

@@ -301,8 +301,9 @@ func projectDigest(p *catalogProject, snap *ticket.Snapshot) (string, error) {
 // with its catalog event, revalidates those projects' waiting entries against
 // the read (§5.2, §6.3), ends their parked runs whose ticket the read has
 // finished (§6.5), then evaluates their retained runs for host-started
-// cleanup (§6.8), starting the cleanups that dispatched once it commits. The
-// caller holds stateMu for writing.
+// cleanup (§6.8), starting the cleanups that dispatched once it commits, and
+// hands each book's state off to be pushed to Folio. The caller holds stateMu
+// for writing.
 func (s *Service) recordCatalog(c *catalog) error {
 	var changes []ledger.WeftChange
 	var spawn []string
@@ -318,6 +319,7 @@ func (s *Service) recordCatalog(c *catalog) error {
 	}
 	s.logChanges("", changes)
 	s.spawn(spawn)
+	s.handOffBooks(c)
 	return nil
 }
 

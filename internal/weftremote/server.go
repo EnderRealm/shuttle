@@ -84,6 +84,12 @@ type Service struct {
 	// client that reads them; nil is one bounded by folioReadBound.
 	books       *bookDocuments
 	folioClient *http.Client
+	// bookPushes are the books' states waiting to be pushed to Folio's live
+	// state, and bookPushRetry how long a failed push waits to be tried
+	// again: with catalogPoll and the hosted page's 15-second read, a step's
+	// change still reaches the page within a minute.
+	bookPushes    *bookPushes
+	bookPushRetry time.Duration
 	// notebooks are the held notebooks' entries the books are joined with,
 	// and agents the scheduler's definitions, which say when each observer
 	// next looks.
@@ -131,7 +137,7 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 		cfg: cfg, store: store, token: token, tokenID: ledger.TokenID(token), hostID: hostID,
 		home: home, log: logger, catalogPoll: 5 * time.Second, prunePoll: time.Hour, started: time.Now(),
 		folders: newFolderHandles(), terms: map[string]*terminalSession{}, books: newBookDocuments(),
-		notebooks: newBookNotebooks(),
+		notebooks: newBookNotebooks(), bookPushes: newBookPushes(), bookPushRetry: 15 * time.Second,
 	}
 	// Dispatch spawns segments through the supervisor, under the contract the
 	// worker probe found; each settled segment may free the slot and
@@ -180,6 +186,7 @@ func Listen(address string) (net.Listener, error) {
 func (s *Service) Serve(ctx context.Context, listener net.Listener) error {
 	go s.watchCatalog(ctx)
 	go s.watchRetention(ctx)
+	go s.pushBooks(ctx)
 	// Waiting entries survive a restart (§12): dispatch resumes once the
 	// restart pass and Restart have run.
 	go s.dispatch()

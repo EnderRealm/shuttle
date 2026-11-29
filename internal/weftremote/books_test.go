@@ -32,12 +32,23 @@ const (
 )
 
 // bookHost is a newBookHost whose Folio is a stub serving each document
-// published to it to the agent bearer, with tk's lock and mutation log under
-// the test's root.
+// published to it to the agent bearer and taking each live state pushed to
+// it, with tk's lock and mutation log under the test's root.
 type bookHost struct {
 	*queueHost
 	mu        sync.Mutex
 	documents map[string][]byte
+	// pushes are the live states PUT to Folio, in order, each with what the
+	// stub answered: 200, or what answer returns where it is set.
+	pushes []livePush
+	answer func() int
+}
+
+// livePush is one PUT to an artifact's live state.
+type livePush struct {
+	path string
+	book map[string]any
+	code int
 }
 
 func newBookStudio(t *testing.T) *bookHost {
@@ -48,6 +59,27 @@ func newBookStudio(t *testing.T) *bookHost {
 	folio := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+folioToken {
 			http.Error(w, `{"error":{"code":"unauthorized"}}`, http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/live") {
+			var state struct {
+				Book map[string]any `json:"book"`
+			}
+			if r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(r.Body).Decode(&state) != nil || state.Book == nil {
+				http.Error(w, `{"error":{"code":"invalid_request"}}`, http.StatusBadRequest)
+				return
+			}
+			b.mu.Lock()
+			answer := b.answer
+			b.mu.Unlock()
+			code := http.StatusOK
+			if answer != nil {
+				code = answer()
+			}
+			b.mu.Lock()
+			b.pushes = append(b.pushes, livePush{path: r.URL.Path, book: state.Book, code: code})
+			b.mu.Unlock()
+			w.WriteHeader(code)
 			return
 		}
 		b.mu.Lock()
