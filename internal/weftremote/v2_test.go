@@ -615,7 +615,8 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 	// fixture names the ticket that adds it. Archive import, terminals, the folder
 	// picker, ticket edits, queue dismissal and ticket tests are the host's own and
 	// are served (§5.4, §5.5, §6.3, §9, §14.3). image_reader is not served with no token
-	// configured, and says that (§5.6). The rest is the slice as the fixture declares it.
+	// configured, and says that (§5.6), and notebook with no notebook held (§5.7). The
+	// rest is the slice as the fixture declares it.
 	fixtureReasons := map[string]any{}
 	for _, c := range slice["capabilities"].([]any) {
 		fixtureReasons[c.(map[string]any)["id"].(string)] = c.(map[string]any)["reason"]
@@ -638,6 +639,11 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 				t.Errorf("unconfigured image_reader = %v", c)
 			}
 			c["reason"] = fixtureReasons["image_reader"]
+		case notebookCapability:
+			if c["state"] != "not_served" || c["reason"] != notebookUnheld {
+				t.Errorf("notebook with none held = %v", c)
+			}
+			c["reason"] = fixtureReasons[notebookCapability]
 		}
 	}
 	for _, key := range []string{"service_versions", "worker_versions", "conformance", "capabilities", "limits"} {

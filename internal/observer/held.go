@@ -62,8 +62,9 @@ const (
 // against `shuttle reconcile`, and it is what keeps Claim and Retire ordered
 // across processes the way Memory's mutex orders them within one.
 //
-// The method set is CommandNotebook's, so a run reads and records through one
-// interface whichever transport the registration names.
+// The methods it shares with CommandNotebook match it, so a run reads and
+// records through one interface whichever transport the registration names;
+// Read and Revise are Held's own.
 //
 // Identity is the observer the notebook belongs to. notebook.json records it
 // with the first commit, and every operation, Push included, refuses a
@@ -142,6 +143,18 @@ func (h Held) List(ctx context.Context) ([]*Entry, error) {
 	return out, err
 }
 
+// Read loads the notebook as it stands into a Memory of its own, so its
+// revision, entries and actions are read together from one state.
+func (h Held) Read(ctx context.Context) (*Memory, error) {
+	var out *Memory
+	err := h.locked(ctx, func() error {
+		var err error
+		out, _, err = h.load()
+		return err
+	})
+	return out, err
+}
+
 func (h Held) Register(ctx context.Context, req Request, q *Question) (*Entry, error) {
 	var out *Entry
 	err := h.mutate(ctx, "register", req, func(m *Memory) (string, error) {
@@ -200,6 +213,19 @@ func (h Held) Retire(ctx context.Context, req Request, entryID, reason string) (
 		return entryID, err
 	})
 	return out, err
+}
+
+// Revise retires entryID and registers q in its place as one commit
+// (Memory.Revise).
+func (h Held) Revise(ctx context.Context, req Request, entryID, reason string, q *Question) (*Retirement, *Entry, error) {
+	var ret *Retirement
+	var out *Entry
+	err := h.mutate(ctx, "revise", req, func(m *Memory) (string, error) {
+		var err error
+		ret, out, err = m.Revise(req, entryID, reason, q)
+		return entryID, err
+	})
+	return ret, out, err
 }
 
 func (h Held) Reopen(ctx context.Context, req Request, entryID, condition string) (*Entry, error) {

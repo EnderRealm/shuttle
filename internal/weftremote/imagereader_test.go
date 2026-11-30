@@ -91,12 +91,13 @@ func (s *studio) probed() {
 func (s *studio) imageReader() (map[string]any, string) {
 	s.t.Helper()
 	service := s.get("/v2/service")["service"].(map[string]any)
-	listed := service["capabilities"].([]any)
-	last := listed[len(listed)-1].(map[string]any)
-	if last["id"] != "image_reader" {
-		s.t.Fatalf("the last capability is %v", last)
+	for _, c := range service["capabilities"].([]any) {
+		if c := c.(map[string]any); c["id"] == "image_reader" {
+			return c, service["conformance"].(string)
+		}
 	}
-	return last, service["conformance"].(string)
+	s.t.Fatalf("discovery declares no image_reader: %v", service["capabilities"])
+	return nil, ""
 }
 
 // printedBy is what `security find-generic-password -g` prints for an item

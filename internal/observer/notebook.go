@@ -74,6 +74,27 @@ func (m *Memory) List() []*Entry {
 	return out
 }
 
+// ClaimedAction is an action claimed against an entry beside its receipt.
+type ClaimedAction struct {
+	Action  *Action
+	Receipt *Receipt
+}
+
+// Actions is a copy of every action claimed against the entry, ordered by
+// action id, each with its receipt.
+func (m *Memory) Actions(entryID string) []ClaimedAction {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []ClaimedAction{}
+	for id, act := range m.actions {
+		if act.QuestionID == entryID {
+			out = append(out, ClaimedAction{Action: act.clone(), Receipt: m.receipts[id].clone()})
+		}
+	}
+	slices.SortFunc(out, func(a, b ClaimedAction) int { return strings.Compare(a.Action.ID, b.Action.ID) })
+	return out
+}
+
 func (m *Memory) Register(req Request, q *Question) (*Entry, error) {
 	if err := q.validate(); err != nil {
 		return nil, err
@@ -90,6 +111,18 @@ func (m *Memory) Register(req Request, q *Question) (*Entry, error) {
 	if err := m.checkRevision(req); err != nil {
 		return nil, err
 	}
+	e, err := m.admit(q)
+	if err != nil {
+		return nil, err
+	}
+	stored := &applied{entry: snapshot(e)}
+	m.commit(req, "register", q, stored)
+	return entryOf(stored), nil
+}
+
+// admit stores a validated question as a new entry, refusing an id the
+// notebook already holds.
+func (m *Memory) admit(q *Question) (*Entry, error) {
 	if held, ok := m.entries[q.ID]; ok {
 		return nil, fieldErr("id", "%q is already registered by %s/%s", q.ID, held.Identity.Domain, held.Identity.Observer)
 	}
@@ -97,9 +130,7 @@ func (m *Memory) Register(req Request, q *Question) (*Entry, error) {
 	// pointer would leave a way around admission, validation and the revision.
 	e := &Entry{ID: q.ID, Identity: q.Identity, Question: q.clone(), State: StateObserving}
 	m.entries[q.ID] = e
-	stored := &applied{entry: snapshot(e)}
-	m.commit(req, "register", q, stored)
-	return entryOf(stored), nil
+	return e, nil
 }
 
 func (m *Memory) Activate(req Request, exp *Experiment) (*Entry, error) {
@@ -354,20 +385,70 @@ func (m *Memory) Retire(req Request, entryID, reason string) (*Retirement, error
 	if err != nil {
 		return nil, err
 	}
+	// The retirement takes effect at the revision the commit below advances to.
+	stored := &applied{retirement: retire(e, reason, m.revision+1)}
+	m.commit(req, "retire", payload, stored)
+	return retirementOf(stored), nil
+}
+
+// retire takes an open entry off the list with the reason, effective at the
+// revision given, and returns the retirement's copy for the request log.
+func retire(e *Entry, reason string, revision int64) *Retirement {
 	e.State = StateRetired
-	ret := &Retirement{
+	e.Retirement = &Retirement{
 		EntryID:  e.ID,
 		Reason:   reason,
 		At:       now(),
 		InFlight: append([]string(nil), e.InFlight...),
-		// The retirement takes effect at the revision the commit below
-		// advances to.
-		Revision: m.revision + 1,
+		Revision: revision,
 	}
-	e.Retirement = ret
-	stored := &applied{retirement: ret.clone()}
-	m.commit(req, "retire", payload, stored)
-	return retirementOf(stored), nil
+	return e.Retirement.clone()
+}
+
+// Revise retires entryID with the reason and registers q in its place, both
+// or neither: every refusal either could make is checked before anything
+// changes. They are two changes, so the revision moves twice, and one
+// request id records the pair; a replay answers both.
+func (m *Memory) Revise(req Request, entryID, reason string, q *Question) (*Retirement, *Entry, error) {
+	if err := q.validate(); err != nil {
+		return nil, nil, err
+	}
+	if err := req.validate(q.Identity); err != nil {
+		return nil, nil, err
+	}
+	if err := checkQualified("entry_id", entryID, req.Identity); err != nil {
+		return nil, nil, err
+	}
+	if reason == "" {
+		return nil, nil, fieldErr("reason", "required: retirement is a decision somebody took, not a deadline that passed")
+	}
+	payload := struct {
+		EntryID  string
+		Reason   string
+		Question *Question
+	}{entryID, reason, q}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prev, err := m.replay(req, "revise", payload)
+	if err != nil || prev != nil {
+		return retirementOf(prev), entryOf(prev), err
+	}
+	if err := m.checkRevision(req); err != nil {
+		return nil, nil, err
+	}
+	old, err := m.open(entryID, "entry_id")
+	if err != nil {
+		return nil, nil, err
+	}
+	// Admission is the last refusal; the retirement after it cannot fail.
+	e, err := m.admit(q)
+	if err != nil {
+		return nil, nil, err
+	}
+	stored := &applied{retirement: retire(old, reason, m.revision+1), entry: snapshot(e)}
+	m.commit(req, "revise", payload, stored)
+	m.revision++
+	return retirementOf(stored), entryOf(stored), nil
 }
 
 func (m *Memory) Reopen(req Request, entryID, condition string) (*Entry, error) {

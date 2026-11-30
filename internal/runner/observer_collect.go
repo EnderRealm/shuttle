@@ -290,6 +290,21 @@ func HeldNotebook(home string, cfg *config.Config, identity observercontract.Ide
 	return heldNotebook(home, identity)
 }
 
+// HeldObserver is the notebook Shuttle holds for the held_notebook
+// registration named in config.json, carrying the identity its definition
+// names, whether or not anything has been written to it yet.
+func HeldObserver(home string, cfg *config.Config, name string) (observercontract.Held, error) {
+	registration, ok := cfg.Observers[name]
+	if !ok || !registration.HeldNotebook {
+		return observercontract.Held{}, fmt.Errorf("observer %q is not a held_notebook registration in config.json", name)
+	}
+	_, definition, _, err := loadObserverDefinition(registration.Definition)
+	if err != nil {
+		return observercontract.Held{}, fmt.Errorf("observer %q definition: %w", name, err)
+	}
+	return heldNotebook(home, definition.Identity)
+}
+
 // heldRegistration is the held_notebook registration whose definition names
 // identity, refusing it as HeldNotebook does.
 func heldRegistration(cfg *config.Config, identity observercontract.Identity) (config.Observer, error) {

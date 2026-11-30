@@ -31,7 +31,8 @@ type capability struct {
 // developmentalCapabilities is §2.3's list in the contract's order, as
 // docs/service-v2/service-developmental.json began it (§2.4). output, landing,
 // cleanup and trial_launch are gated by the worker probe instead
-// (workerGate) and image_reader by the host's configuration and Keychain;
+// (workerGate), image_reader by the host's configuration and Keychain, and
+// notebook by whether the host holds an observer's notebook;
 // archive import, terminals, the folder picker, ticket edits, queue dismissal
 // and ticket tests are the host's alone and served.
 var developmentalCapabilities = []capability{
@@ -54,6 +55,7 @@ var developmentalCapabilities = []capability{
 	{ID: "ticket_test"},
 	{ID: "trial_launch"},
 	{ID: imageReaderCapability},
+	{ID: notebookCapability},
 }
 
 // notServedRoutes maps each route of a not-served capability (§3, §4.3) to
@@ -73,6 +75,8 @@ var notServedRoutes = []struct {
 	{http.MethodPost, regexp.MustCompile(`^/v2/queue/([^/]+/dismiss|dismiss-settled)$`), "queue_dismiss"},
 	{http.MethodPost, ticketTest, "ticket_test"},
 	{http.MethodGet, regexp.MustCompile(`^/v2/image-reader$`), imageReaderCapability},
+	{http.MethodGet, regexp.MustCompile(`^/v2/observers(/[^/]+/[^/]+/entries(/[^/]+)?)?$`), notebookCapability},
+	{http.MethodPost, regexp.MustCompile(`^/v2/observers/[^/]+/[^/]+/entries(/[^/]+/(revise|retire|observations|corrections))?$`), notebookCapability},
 }
 
 // Each route answers its version's errors; §2.5 names the versions this host
@@ -105,6 +109,10 @@ func (s *Service) capabilities() []capability {
 		case imageReaderCapability:
 			if s.cfg.Weft.ImageReader == (config.ImageReader{}) {
 				listed[i].Reason = imageReaderUnconfigured
+			}
+		case notebookCapability:
+			if !s.holdsNotebook() {
+				listed[i].Reason = notebookUnheld
 			}
 		}
 	}
@@ -181,6 +189,20 @@ func (s *Service) serveV2(w http.ResponseWriter, r *http.Request, path string) {
 		s.handleBook(w, m[1], m[2])
 	case r.Method == http.MethodGet && path == "/v2/image-reader":
 		s.handleImageReader(w)
+	case r.Method == http.MethodGet && path == "/v2/observers":
+		s.handleObservers(w)
+	case r.Method == http.MethodGet && notebookEntries.MatchString(path):
+		m := notebookEntries.FindStringSubmatch(path)
+		s.handleNotebookEntries(w, m[1], m[2])
+	case r.Method == http.MethodGet && notebookEntry.MatchString(path):
+		m := notebookEntry.FindStringSubmatch(path)
+		s.handleNotebookEntry(w, m[1], m[2], m[3])
+	case r.Method == http.MethodPost && notebookEntries.MatchString(path):
+		m := notebookEntries.FindStringSubmatch(path)
+		s.handleNotebookQuestion(w, r, m[1], m[2])
+	case r.Method == http.MethodPost && notebookCommand.MatchString(path):
+		m := notebookCommand.FindStringSubmatch(path)
+		s.handleNotebookCommand(w, r, m[1], m[2], m[3], m[4])
 	case r.Method == http.MethodGet && path == "/v2/runs":
 		s.handleV2Runs(w, r)
 	case r.Method == http.MethodGet && outputRoute.MatchString(path):
@@ -285,10 +307,10 @@ func (s *Service) notServedMessage(listed []capability, id string) (string, bool
 }
 
 // conformance is complete only when every desktop capability — all but
-// the extensions, trial_launch and image_reader — is served (§2.3).
+// the extensions, trial_launch, image_reader and notebook — is served (§2.3).
 func conformance(capabilities []capability) string {
 	for _, c := range capabilities {
-		if c.ID != "trial_launch" && c.ID != imageReaderCapability && c.Reason != "" {
+		if c.ID != "trial_launch" && c.ID != imageReaderCapability && c.ID != notebookCapability && c.Reason != "" {
 			return "developmental"
 		}
 	}

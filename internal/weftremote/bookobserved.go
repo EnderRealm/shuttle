@@ -2,6 +2,7 @@ package weftremote
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"shuttle/internal/agentdef"
+	"shuttle/internal/ledger"
 	"shuttle/internal/observer"
 	"shuttle/internal/runner"
 	"shuttle/internal/schedule"
@@ -17,11 +19,15 @@ import (
 
 // bookNotebooks is every entry of the notebooks Shuttle holds, as the watch
 // of tk last read them, and the reason last logged for each held_notebook
-// registration that could not be read.
+// registration that could not be read. revisions is each notebook's revision
+// its last notebook event carried, or the watch first read, guarded by the
+// service's stateMu rather than mu: the event and the record of it are
+// written under that lock together.
 type bookNotebooks struct {
-	mu      sync.Mutex
-	entries []*heldEntry
-	logged  map[string]string
+	mu        sync.Mutex
+	entries   []*heldEntry
+	logged    map[string]string
+	revisions map[observer.Identity]int64
 }
 
 // heldEntry is a held notebook's entry and when the observer holding it next
@@ -32,7 +38,7 @@ type heldEntry struct {
 }
 
 func newBookNotebooks() *bookNotebooks {
-	return &bookNotebooks{logged: map[string]string{}}
+	return &bookNotebooks{logged: map[string]string{}, revisions: map[observer.Identity]int64{}}
 }
 
 // SetAgents is the agent definitions the daemon's scheduler fires, which say
@@ -50,16 +56,23 @@ func (b *bookNotebooks) read() []*heldEntry {
 }
 
 // readNotebooks reads every notebook Shuttle holds, outside any lock or
-// transaction, and names in the host's log each registration whose notebook
-// no book is joined with, once for each reason.
+// transaction, names in the host's log each registration whose notebook no
+// book is joined with, once for each reason, and records the notebook event
+// of each whose revision moved.
 func (s *Service) readNotebooks(now time.Time) {
 	var entries []*heldEntry
+	revisions := map[observer.Identity]int64{}
 	for _, name := range slices.Sorted(maps.Keys(s.cfg.Observers)) {
 		if !s.cfg.Observers[name].HeldNotebook {
 			continue
 		}
-		// A held notebook runs no domain command, so no HOME is passed for one.
-		listed, err := runner.ObserverEntries(context.Background(), s.home, "", s.cfg, name)
+		held, err := runner.HeldObserver(s.home, s.cfg, name)
+		var m *observer.Memory
+		if err == nil {
+			if m, err = held.Read(context.Background()); err != nil {
+				err = fmt.Errorf("observer %q notebook: %w", name, err)
+			}
+		}
 		reason := ""
 		if err != nil {
 			reason = err.Error()
@@ -75,13 +88,54 @@ func (s *Service) readNotebooks(now time.Time) {
 			continue
 		}
 		next := s.nextLook(name, now)
-		for _, e := range listed {
+		for _, e := range notebookList(m, held.Identity) {
 			entries = append(entries, &heldEntry{Entry: e, next: next})
 		}
+		revisions[held.Identity] = m.Revision()
 	}
 	s.notebooks.mu.Lock()
 	s.notebooks.entries = entries
 	s.notebooks.mu.Unlock()
+	s.recordNotebooks(revisions)
+}
+
+// recordNotebooks writes the notebook event of each notebook whose revision
+// moved past the one last recorded: a change a run, the observer door or a
+// reconciliation made (§5.7). A write through this host recorded its own. The
+// first read of a notebook since the host started records its revision and
+// writes no event, so a change made while the host was down is read by the
+// client's rebuild rather than announced.
+func (s *Service) recordNotebooks(revisions map[observer.Identity]int64) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	var moved []observer.Identity
+	for identity, revision := range revisions {
+		last, seen := s.notebooks.revisions[identity]
+		if !seen {
+			s.notebooks.revisions[identity] = revision
+		} else if revision > last {
+			moved = append(moved, identity)
+		}
+	}
+	if len(moved) == 0 {
+		return
+	}
+	slices.SortFunc(moved, func(a, b observer.Identity) int { return strings.Compare(observerID(a), observerID(b)) })
+	err := s.store.WeftTx(func(t *ledger.WeftTx) error {
+		for _, identity := range moved {
+			if err := t.NotebookEvent(observerID(identity), revisions[identity]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		s.log.Printf("weft notebook host=%s: the next read retries the notebook events it could not write: %v", s.hostID, err)
+		return
+	}
+	for _, identity := range moved {
+		s.notebooks.revisions[identity] = revisions[identity]
+	}
 }
 
 // nextLook is the next slot of any agent whose observer is the registration
@@ -164,9 +218,14 @@ func observationFacts(a *observer.Assessment) []string {
 			facts = append(facts, oneLine(r.Name+": unavailable ("+r.Unavailable+")"))
 			continue
 		}
-		facts = append(facts, oneLine(r.Name+": "+strconv.FormatFloat(*r.Value, 'f', -1, 64)+" "+r.Unit))
+		facts = append(facts, readingLine(r))
 	}
 	return facts
+}
+
+// readingLine is a reading taken, as `name: value unit`.
+func readingLine(r observer.Reading) string {
+	return oneLine(r.Name + ": " + strconv.FormatFloat(*r.Value, 'f', -1, 64) + " " + r.Unit)
 }
 
 // observedGroup is the Observed group a step's entry is served under, or ""

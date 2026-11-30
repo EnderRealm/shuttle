@@ -24,6 +24,7 @@ import (
 	"shuttle/internal/agentdef"
 	"shuttle/internal/config"
 	"shuttle/internal/ledger"
+	"shuttle/internal/observer"
 )
 
 const (
@@ -95,6 +96,12 @@ type Service struct {
 	// next looks.
 	notebooks *bookNotebooks
 	agents    []*agentdef.Definition
+	// releaseObserved and pushHeld are the test seams over
+	// runner.ReleaseObserved and runner.PushHeldNotebook, which a person's
+	// notebook write applies as the observer door does; nil runs the real
+	// ones.
+	releaseObserved func(entry *observer.Entry, observation *observer.Assessment, requestID string) observer.DoorRelease
+	pushHeld        func(ctx context.Context, identity observer.Identity) (string, error)
 }
 
 func New(cfg *config.Config, store *ledger.Store, token, home string, logger *log.Logger) (*Service, error) {

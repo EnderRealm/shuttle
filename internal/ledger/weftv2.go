@@ -333,6 +333,24 @@ type bookEventPayload struct {
 	Revision        int64  `json:"revision"`
 }
 
+// NotebookEvent writes the notebook event for a committed change to the
+// notebook of observer, a <domain>/<observer> id, at the revision it moved to
+// (§5.7).
+func (t *WeftTx) NotebookEvent(observer string, revision int64) error {
+	stamp := t.Stamp()
+	return appendWeftEventTx(t.tx, "", "notebook", stamp, func(seq int64) any {
+		return notebookEventPayload{ContractVersion: WeftServiceVersion, Seq: seq, TS: stamp, Observer: observer, Revision: revision}
+	})
+}
+
+type notebookEventPayload struct {
+	ContractVersion string `json:"contract_version"`
+	Seq             int64  `json:"seq"`
+	TS              string `json:"ts"`
+	Observer        string `json:"observer"`
+	Revision        int64  `json:"revision"`
+}
+
 func appendCatalogEventTx(tx *sql.Tx, project string, revision int64, stamp string) error {
 	return appendWeftEventTx(tx, "", "catalog", stamp, func(seq int64) any {
 		return catalogEventPayload{
