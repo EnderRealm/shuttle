@@ -238,6 +238,17 @@ func (u *Updater) held() (string, error) {
 // mid-cycle, which is what makes an update pause found here a stale one, so
 // anything else that claims the update pause takes it first.
 func Lock(home string) (unlock func(), held bool, err error) {
+	f, held, err := LockFile(home)
+	if err != nil || !held {
+		return nil, held, err
+	}
+	return func() { f.Close() }, true, nil
+}
+
+// LockFile is Lock answering the locked file, which closing unlocks. The lock
+// is flock's, held by the open file description, so a child the file is
+// passed to holds it for as long as either has it open.
+func LockFile(home string) (lock *os.File, held bool, err error) {
 	if err := ledger.EnsureHome(home); err != nil {
 		return nil, false, err
 	}
@@ -252,7 +263,7 @@ func Lock(home string) (unlock func(), held bool, err error) {
 		}
 		return nil, false, err
 	}
-	return func() { f.Close() }, true, nil
+	return f, true, nil
 }
 
 func (u *Updater) openLedger() error {

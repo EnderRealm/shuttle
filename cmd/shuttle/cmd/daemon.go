@@ -156,7 +156,8 @@ exits 1 without printing it a second time; shuttle status shows the record.`,
 				return err
 			}
 			service.SetAgents(sched.Defs)
-			// weft-service/v2 §12 steps 3, 4 and 5, after the restart pass above
+			service.SetBinder(routeBind)
+			// weft-service/v2 §12 steps 3, 4, 5 and 7, after the restart pass above
 			// (step 1) and before the listener accepts or anything dispatches.
 			if err := service.Restart(); err != nil {
 				return fmt.Errorf("weft restart: %w", err)

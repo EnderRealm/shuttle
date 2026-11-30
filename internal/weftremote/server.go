@@ -102,6 +102,11 @@ type Service struct {
 	// ones.
 	releaseObserved func(entry *observer.Entry, observation *observer.Assessment, requestID string) observer.DoorRelease
 	pushHeld        func(ctx context.Context, identity observer.Identity) (string, error)
+	// binder is the bind a project's bind runs (§5.10), and binds each bind
+	// in flight by its token and key, closed when it ends.
+	binder  Binder
+	bindsMu sync.Mutex
+	binds   map[string]chan struct{}
 }
 
 func New(cfg *config.Config, store *ledger.Store, token, home string, logger *log.Logger) (*Service, error) {
@@ -145,6 +150,7 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 		home: home, log: logger, catalogPoll: 5 * time.Second, prunePoll: time.Hour, started: time.Now(),
 		folders: newFolderHandles(), terms: map[string]*terminalSession{}, books: newBookDocuments(),
 		notebooks: newBookNotebooks(), bookPushes: newBookPushes(), bookPushRetry: 15 * time.Second,
+		binds: map[string]chan struct{}{},
 	}
 	// Dispatch spawns segments through the supervisor, under the contract the
 	// worker probe found; each settled segment may free the slot and

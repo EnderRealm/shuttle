@@ -130,6 +130,12 @@ func xmlEscape(s string) string {
 	return b.String()
 }
 
+// DaemonLogPath is daemon.log under the state root home, where launchd sends
+// the daemon's and the watchdog's output.
+func DaemonLogPath(home string) string {
+	return filepath.Join(home, daemonLogFile)
+}
+
 // DaemonSpec persists the daemon's environment before returning the plist
 // shape. A later updater can therefore reproduce it without inheriting the
 // shell that performed the original install.
@@ -154,7 +160,7 @@ func DaemonSpec(program string) (Spec, error) {
 		Label:                   DaemonLabel,
 		Program:                 program,
 		Args:                    []string{"daemon"},
-		LogPath:                 filepath.Join(home, daemonLogFile),
+		LogPath:                 DaemonLogPath(home),
 		Env:                     env,
 		KeepAlive:               true,
 		RunAtLoad:               true,

@@ -19,6 +19,10 @@ const restartBarrierKey = "restart_barrier_until"
 // so a scheduled slot stays due and the next tick after the barrier claims it.
 var ErrRestarting = errors.New("shuttle is restarting for an update, which holds new work until it finishes; nothing was recorded, so try again then")
 
+// ErrWorkAppeared is ArmRestartBarrier's refusal of a restart that would kill
+// work which started after the drain.
+var ErrWorkAppeared = errors.New("work appeared after the drain")
+
 // deliveryDrainWindow is how long after a run completes its pending email
 // counts as in flight. The send follows the row going completed, in the same
 // worker; a row still pending past this was orphaned by an earlier restart and
@@ -128,7 +132,7 @@ func (s *Store) ArmRestartBarrier(lease time.Duration) error {
 			return err
 		}
 		if !work.Empty() {
-			return fmt.Errorf("work appeared after the drain: %s", strings.Join(slices.Concat(work.Runs, work.Terminals), ", "))
+			return fmt.Errorf("%w: %s", ErrWorkAppeared, strings.Join(slices.Concat(work.Runs, work.Terminals), ", "))
 		}
 		_, err = tx.Exec(`INSERT INTO weft_settings(key,value) VALUES(?,?)
 			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, restartBarrierKey, s.now().Add(lease).Unix())

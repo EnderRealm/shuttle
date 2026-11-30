@@ -23,6 +23,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"shuttle/internal/config"
+	"shuttle/internal/launchd"
 	"shuttle/internal/ledger"
 	"shuttle/internal/updater"
 	"shuttle/internal/weftremote"
@@ -94,21 +95,46 @@ report the project as /v2/projects sees it. The checkout stays on disk.`,
 	},
 }
 
+// weftBindRestartCmd is the detached helper a bind the service ran hands its
+// restart to: the daemon that served the bind is the one restarted, so it
+// cannot wait on the restart itself. It inherits the updater's lock as fd 3
+// and holds it, unread, until it exits, which keeps any updater cycle from
+// taking the hold for stale; its output goes to daemon.log.
+var weftBindRestartCmd = &cobra.Command{
+	Use:           "bind-restart <project>",
+	Short:         "Restart the daemon over a binding the service wrote (internal)",
+	Hidden:        true,
+	Args:          cobra.ExactArgs(1),
+	SilenceUsage:  true,
+	SilenceErrors: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return weftBindRestart(ctx, cmd.OutOrStdout(), args[0])
+	},
+}
+
 func init() {
-	weftCmd.AddCommand(weftBindCmd, weftUnbindCmd)
+	weftCmd.AddCommand(weftBindCmd, weftUnbindCmd, weftBindRestartCmd)
 	rootCmd.AddCommand(weftCmd)
 }
 
-// Seams for a test to stand in for the clone, launchd and the service.
+// Seams for a test to stand in for the clone, launchd, the service and the
+// bind route's restart helper.
 var (
 	runProvision = func(script, origin string, stdout, stderr io.Writer) error {
 		c := exec.Command(script, origin)
 		c.Stdout, c.Stderr = stdout, stderr
 		return c.Run()
 	}
-	restartDaemon = rebootstrapDaemon
-	weftToken     = (*config.Config).WeftToken
-	readProjects  = readV2Projects
+	restartDaemon    = rebootstrapDaemon
+	weftToken        = (*config.Config).WeftToken
+	readProjects     = readV2Projects
+	spawnBindRestart = startBindRestart
+	// bindRestartDelay lets the daemon that spawned the helper finish writing
+	// the bind's response before the restart takes it down; a client that
+	// misses it anyway reads it from its retry.
+	bindRestartDelay = 2 * time.Second
 )
 
 // errTokenRefused is a /v2/projects answer no retry changes: the service is
@@ -116,19 +142,52 @@ var (
 var errTokenRefused = errors.New("the service refuses the token weft.keychain_item names")
 
 func weftBind(ctx context.Context, out, errOut io.Writer, origin string) error {
+	h, err := provisionBinding(ctx, out, errOut, origin)
+	if err != nil {
+		return err
+	}
+	defer h.lock.Close()
+	defer h.store.Close()
+	p, err := restartBinding(ctx, out, "bind", h.name, h.path, h.cfg, h.store)
+	if err != nil {
+		return err
+	}
+	return reportBound(out, h.name, p)
+}
+
+// bindHold is a bind provisioned and written, the restart hold up on store and
+// lock, the updater's, held: what is left is the restart, and taking the hold
+// down.
+type bindHold struct {
+	binary, name, checkout, path string
+	cfg                          *config.Config
+	store                        *ledger.Store
+	lock                         *os.File
+}
+
+// provisionBinding is the bind `shuttle weft bind` and the service's bind
+// route both run, up to the restart: every refusal that leaves nothing
+// behind, the clone, then the binding written under the restart hold. A
+// refusal leaves config.json as it was, no hold and the lock free.
+func provisionBinding(ctx context.Context, out, errOut io.Writer, origin string) (_ *bindHold, err error) {
 	name, ok := tkProjectFromRemote(origin)
 	if !ok {
-		return fmt.Errorf("bind: refusing %s: it names no project tk can resolve (derived name: %q); nothing provisioned, config.json left as it was", origin, name)
+		return nil, fmt.Errorf("bind: refusing %s: it names no project tk can resolve (derived name: %q); nothing provisioned, config.json left as it was", origin, name)
 	}
 	// The restart re-pins the daemon's jobs to this binary.
-	if _, err := pinnedExecutable(); err != nil {
-		return fmt.Errorf("bind: %w; nothing provisioned, config.json left as it was", err)
-	}
-	unlock, err := lockUpdater()
+	binary, err := pinnedExecutable()
 	if err != nil {
-		return fmt.Errorf("bind: %w; nothing provisioned, config.json left as it was", err)
+		return nil, fmt.Errorf("bind: %w; nothing provisioned, config.json left as it was", err)
 	}
-	defer unlock()
+	lock, err := lockUpdater()
+	if err != nil {
+		return nil, fmt.Errorf("bind: %w; nothing provisioned, config.json left as it was", err)
+	}
+	defer func() {
+		if err != nil {
+			lock.Close()
+		}
+	}()
 	checkout := filepath.Join(config.HostedRepositoriesRoot, name)
 	add := func(repos object) (object, error) {
 		if i := repos.index(name); i >= 0 {
@@ -145,31 +204,31 @@ func weftBind(ctx context.Context, out, errOut io.Writer, origin string) error {
 	// refused bind leaves no checkout behind.
 	path, _, _, cfg, err := editConfig(add)
 	if err != nil {
-		return fmt.Errorf("bind: %w; nothing provisioned, config.json left as it was", err)
+		return nil, fmt.Errorf("bind: %w; nothing provisioned, config.json left as it was", err)
 	}
 	if err := servable(path, cfg); err != nil {
-		return fmt.Errorf("bind: %w; nothing provisioned, config.json left as it was", err)
+		return nil, fmt.Errorf("bind: %w; nothing provisioned, config.json left as it was", err)
 	}
 	fmt.Fprintf(out, "bind: %s with weft.repositories.%s = %s passes the daemon's loader\n", path, name, checkout)
 	if err := restartable(); err != nil {
-		return fmt.Errorf("bind: %w; nothing provisioned, config.json left as it was", err)
+		return nil, fmt.Errorf("bind: %w; nothing provisioned, config.json left as it was", err)
 	}
 	fmt.Fprintf(out, "bind: nothing a daemon restart would kill is running, and %s is not paused\n", ledger.WeftAgent)
 
 	script, err := provisionScript()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	fmt.Fprintf(out, "bind: provisioning %s: %s %s\n", checkout, script, origin)
 	var stdout bytes.Buffer
 	if err := runProvision(script, origin, &stdout, errOut); err != nil {
-		return fmt.Errorf("bind: %s %s: %w; config.json left as it was", script, origin, err)
+		return nil, fmt.Errorf("bind: %s %s: %w; config.json left as it was", script, origin, err)
 	}
 	// The script derives the name itself; holding its output to the name
 	// derived here catches the two drifting apart before the binding is
 	// written under the wrong one.
 	if !slices.Contains(strings.Split(stdout.String(), "\n"), "published: "+checkout) {
-		return fmt.Errorf("bind: %s did not report publishing %s (it printed %q); config.json left as it was", script, checkout, stdout.String())
+		return nil, fmt.Errorf("bind: %s did not report publishing %s (it printed %q); config.json left as it was", script, checkout, stdout.String())
 	}
 	fmt.Fprintf(out, "bind: published %s\n", checkout)
 
@@ -178,10 +237,105 @@ func weftBind(ctx context.Context, out, errOut io.Writer, origin string) error {
 	// check are made again. A refusal now leaves the checkout published, and
 	// provision-checkout.sh refuses a name that exists.
 	unbound := fmt.Sprintf("; %s is published and unbound: once nothing runs, remove it and run bind again", checkout)
-	p, err := commitBinding(ctx, out, "bind", name, add, unbound)
+	path, cfg, store, err := writeBinding(ctx, out, "bind", add, unbound)
+	if err != nil {
+		return nil, err
+	}
+	return &bindHold{binary: binary, name: name, checkout: checkout, path: path, cfg: cfg, store: store, lock: lock}, nil
+}
+
+// routeBind is the bind POST /v2/projects/{project}/bind runs (weft-service/v2
+// §5.10), origin being what git printed in project's tk path: provisionBinding,
+// `shuttle weft bind`'s own, refused where tk would resolve origin as another
+// project. The restart is handed to the bind-restart helper.
+func routeBind(ctx context.Context, project, origin string, log io.Writer) (*weftremote.Bound, error) {
+	if name, ok := tkProjectFromRemote(origin); !ok || name != project {
+		return nil, fmt.Errorf("bind: refusing %s: tk resolves it as %q, not %s; nothing provisioned, config.json left as it was", origin, name, project)
+	}
+	h, err := provisionBinding(ctx, log, log, origin)
+	if err != nil {
+		return nil, err
+	}
+	release := func() {
+		releaseHold(log, "bind", h.store)
+		h.store.Close()
+		h.lock.Close()
+	}
+	return &weftremote.Bound{
+		Checkout: h.checkout,
+		Restart: func() error {
+			if err := spawnBindRestart(h.binary, h.name, h.lock); err != nil {
+				release()
+				return fmt.Errorf("bind: start the restart helper: %w; %s is written, and the daemon reads it at its next start", err, h.path)
+			}
+			// The helper holds the lock and takes the hold down from here.
+			h.store.Close()
+			h.lock.Close()
+			return nil
+		},
+		Release: release,
+	}, nil
+}
+
+// startBindRestart spawns the detached bind-restart helper in its own
+// session, as the updater spawns `updater reexec`, so the daemon's teardown
+// does not take it with it. lock, the updater's, is its fd 3, so the lock is
+// held across the restart; its output goes to daemon.log, beside the daemon's
+// own account of the bind and the restart.
+func startBindRestart(binary, project string, lock *os.File) error {
+	home, err := config.Home()
 	if err != nil {
 		return err
 	}
+	logFile, err := os.OpenFile(launchd.DaemonLogPath(home), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	c := exec.Command(binary, "weft", "bind-restart", project)
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	c.Stdout, c.Stderr = logFile, logFile
+	c.ExtraFiles = []*os.File{lock}
+	return c.Start()
+}
+
+// weftBindRestart is the helper's work: once bindRestartDelay has passed,
+// the restart, awaiting /v2/projects and taking the hold down, as `shuttle
+// weft bind` does in-process. An interrupt during the delay takes the hold
+// down with no restart. A failure before the ledger opens leaves the hold to
+// the updater's next poll, once this process and its lock are gone, or to the
+// lease.
+func weftBindRestart(ctx context.Context, out io.Writer, name string) error {
+	path, err := config.Path()
+	if err != nil {
+		return fmt.Errorf("bind: %w", err)
+	}
+	store, err := openLedger()
+	if err != nil {
+		return fmt.Errorf("bind: %w", err)
+	}
+	defer store.Close()
+	select {
+	case <-ctx.Done():
+		releaseHold(out, "bind", store)
+		return fmt.Errorf("bind: %w; the daemon was not restarted, and %s is written, which it reads at its next start", ctx.Err(), path)
+	case <-time.After(bindRestartDelay):
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		releaseHold(out, "bind", store)
+		return fmt.Errorf("bind: %w; the daemon was not restarted", err)
+	}
+	p, err := restartBinding(ctx, out, "bind", name, path, cfg, store)
+	if err != nil {
+		return err
+	}
+	return reportBound(out, name, p)
+}
+
+// reportBound refuses a bind the restarted daemon does not report name
+// available or empty from, p being name as /v2/projects lists it.
+func reportBound(out io.Writer, name string, p *v2Project) error {
 	if p == nil {
 		return fmt.Errorf("bind: /v2/projects lists no %s: tk's config.yaml (paths.tk_config) registers no such project, so the binding has nothing to serve", name)
 	}
@@ -197,11 +351,11 @@ func weftUnbind(ctx context.Context, out io.Writer, name string) error {
 	if _, err := pinnedExecutable(); err != nil {
 		return fmt.Errorf("unbind: %w; config.json left as it was", err)
 	}
-	unlock, err := lockUpdater()
+	lock, err := lockUpdater()
 	if err != nil {
 		return fmt.Errorf("unbind: %w; config.json left as it was", err)
 	}
-	defer unlock()
+	defer lock.Close()
 	remove := func(repos object) (object, error) {
 		if repos.index(name) < 0 {
 			return nil, fmt.Errorf("%s is not bound in weft.repositories", name)
@@ -223,10 +377,24 @@ func weftUnbind(ctx context.Context, out io.Writer, name string) error {
 	return nil
 }
 
-// commitBinding makes edit to weft.repositories, writes it once the daemon's
-// loader passes it and the restart hold is up, restarts the daemon and returns
-// name as /v2/projects reports it, nil when unlisted. refused is appended to a
-// refusal that left config.json as it was. The caller holds the updater's lock.
+// commitBinding makes edit to weft.repositories, writes it, restarts the
+// daemon and returns name as /v2/projects reports it, nil when unlisted.
+// refused is appended to a refusal that left config.json as it was. The caller
+// holds the updater's lock.
+func commitBinding(ctx context.Context, out io.Writer, verb, name string, edit func(object) (object, error), refused string) (*v2Project, error) {
+	path, cfg, store, err := writeBinding(ctx, out, verb, edit, refused)
+	if err != nil {
+		return nil, err
+	}
+	defer store.Close()
+	return restartBinding(ctx, out, verb, name, path, cfg, store)
+}
+
+// writeBinding makes edit to weft.repositories and writes it once the daemon's
+// loader passes it and the restart hold is up, returning config.json's path,
+// the config written and the ledger the hold is on, open. A refusal leaves
+// config.json as it was and no hold of its own; refused is appended to it. The
+// caller holds the updater's lock.
 //
 // The hold is the updater's own: the update pause shuts every weft claim, and
 // ArmRestartBarrier is the final restart check made in one transaction with
@@ -234,30 +402,31 @@ func weftUnbind(ctx context.Context, out io.Writer, name string) error {
 // that check and the restart. The updater's lock is what makes the pause this
 // command's to release: no updater cycle claimed it, and none can run to clear
 // it as stale until the release.
-func commitBinding(ctx context.Context, out io.Writer, verb, name string, edit func(object) (object, error), refused string) (*v2Project, error) {
+func writeBinding(ctx context.Context, out io.Writer, verb string, edit func(object) (object, error), refused string) (string, *config.Config, *ledger.Store, error) {
 	path, before, after, cfg, err := editConfig(edit)
 	if err == nil {
 		err = servable(path, cfg)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w; config.json left as it was%s", verb, err, refused)
+		return "", nil, nil, fmt.Errorf("%s: %w; config.json left as it was%s", verb, err, refused)
 	}
 	store, err := openLedger()
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w; config.json left as it was%s", verb, err, refused)
+		return "", nil, nil, fmt.Errorf("%s: %w; config.json left as it was%s", verb, err, refused)
 	}
-	defer store.Close()
 	claimed, reason, err := store.ClaimUpdatePause()
 	if err == nil && !claimed {
 		err = alreadyPaused(reason)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w; config.json left as it was%s", verb, err, refused)
+		store.Close()
+		return "", nil, nil, fmt.Errorf("%s: %w; config.json left as it was%s", verb, err, refused)
 	}
-	defer releaseHold(out, verb, store)
 	err = idle(store)
 	if err == nil {
-		err = store.ArmRestartBarrier(restartHoldLease)
+		if err = store.ArmRestartBarrier(restartHoldLease); errors.Is(err, ledger.ErrWorkAppeared) {
+			err = &weftremote.RestartBlocked{Err: err}
+		}
 	}
 	// ctx ends on an interrupt, which the signal context keeps from killing
 	// the process so the hold is released; one taken before this point, during
@@ -271,9 +440,19 @@ func commitBinding(ctx context.Context, out io.Writer, verb, name string, edit f
 		backup, err = replaceConfig(path, before, after)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w; config.json left as it was%s", verb, err, refused)
+		releaseHold(out, verb, store)
+		store.Close()
+		return "", nil, nil, fmt.Errorf("%s: %w; config.json left as it was%s", verb, err, refused)
 	}
 	fmt.Fprintf(out, "%s: wrote %s; the file it replaced is %s\n", verb, path, backup)
+	return path, cfg, store, nil
+}
+
+// restartBinding restarts the daemon over the binding writeBinding wrote to
+// path, takes the restart hold on store down and returns name as /v2/projects
+// reports it, nil when unlisted.
+func restartBinding(ctx context.Context, out io.Writer, verb, name, path string, cfg *config.Config, store *ledger.Store) (*v2Project, error) {
+	defer releaseHold(out, verb, store)
 	if err := restartDaemon(); err != nil {
 		return nil, fmt.Errorf("%s: restart the daemon: %w; %s is written, and the daemon reads it at its next start", verb, err, path)
 	}
@@ -307,20 +486,20 @@ func releaseHold(out io.Writer, verb string, store *ledger.Store) {
 
 // lockUpdater takes the updater's lock, refusing while an updater cycle has
 // it: that cycle may be about to claim the update pause and restart the
-// daemon itself.
-func lockUpdater() (func(), error) {
+// daemon itself. Closing the file unlocks it.
+func lockUpdater() (*os.File, error) {
 	home, err := config.Home()
 	if err != nil {
 		return nil, err
 	}
-	unlock, held, err := updater.Lock(home)
+	lock, held, err := updater.LockFile(home)
 	if err != nil {
 		return nil, err
 	}
 	if !held {
-		return nil, errors.New("the updater's lock is held, by an updater poll, which may restart the daemon itself, or another weft bind or unbind; run this again once it is free")
+		return nil, &weftremote.RestartBlocked{Err: errors.New("the updater's lock is held, by an updater poll, which may restart the daemon itself, or another weft bind or unbind; run this again once it is free")}
 	}
-	return unlock, nil
+	return lock, nil
 }
 
 // tkProjectFromRemote is the project tk derives from a remote.origin.url, as
@@ -403,7 +582,7 @@ func restartable() error {
 // operator's, auth or streak pause is not this command's to take over or
 // lift, and an update's restarts the daemon itself.
 func alreadyPaused(reason string) error {
-	return fmt.Errorf("%s is already paused (%s), and the restart holds new work by pausing it, which takes over no other pause; run this again once that pause lifts", ledger.WeftAgent, reason)
+	return &weftremote.RestartBlocked{Err: fmt.Errorf("%s is already paused (%s), and the restart holds new work by pausing it, which takes over no other pause; run this again once that pause lifts", ledger.WeftAgent, reason)}
 }
 
 // idle refuses a restart that would kill something, as the updater's drain
@@ -414,7 +593,7 @@ func idle(store *ledger.Store) error {
 		return err
 	}
 	if !work.Empty() {
-		return fmt.Errorf("a daemon restart would kill what is running: %s", strings.Join(slices.Concat(work.Runs, work.Terminals), ", "))
+		return &weftremote.RestartBlocked{Err: fmt.Errorf("a daemon restart would kill what is running: %s", strings.Join(slices.Concat(work.Runs, work.Terminals), ", "))}
 	}
 	return nil
 }

@@ -69,6 +69,8 @@ func refusalStatus(code string) int {
 		return http.StatusUpgradeRequired
 	case code == "capability_not_served":
 		return http.StatusNotImplemented
+	case code == "bind_failed":
+		return http.StatusInternalServerError
 	}
 	return http.StatusConflict
 }
@@ -427,7 +429,7 @@ func (s *Service) dispatchWith(c *catalog, owed bool) {
 	s.spawn(spawn)
 }
 
-// Restart is §12's steps 3, 4 and 5, which follow the restart pass the
+// Restart is §12's steps 3, 4, 5 and 7, which follow the restart pass the
 // daemon has already run (steps 1 and 2) and precede the listener and any
 // dispatch; then the worker probe (§2.6), the retention prune (§8.1) and the
 // Codex allowance probe, which runs in the background (§5.3). The reconciles
@@ -435,7 +437,7 @@ func (s *Service) dispatchWith(c *catalog, owed bool) {
 // run whose ticket tk reads finished is ended (§6.5) and every retained run of
 // every project is evaluated for host-started cleanup (§6.8), which picks up
 // runs parked or retained before either shipped and changes missed while the
-// daemon was down, all before dispatch.
+// daemon was down, all before dispatch. Last, the catalog is recorded.
 func (s *Service) Restart() error {
 	if err := s.interruptTerminals(); err != nil {
 		return err
@@ -490,7 +492,13 @@ func (s *Service) Restart() error {
 	}
 	s.logChanges("", changes)
 	s.spawn(spawn)
-	return nil
+	// §12 step 7: the catalog event of a project the restarting bind bound,
+	// and of any other whose digest moved while the daemon was down, is
+	// written before the listener accepts, so a reconnect replays it.
+	s.stateMu.Lock()
+	err = s.recordCatalog(c)
+	s.stateMu.Unlock()
+	return err
 }
 
 // archiveHead is the commit ref names in repo, or "" when there is none.

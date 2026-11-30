@@ -613,10 +613,11 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 	// output, landing, cleanup and trial_launch are gated by the worker probe
 	// (§2.6): unprobed, each is not served and says what it needs, where the
 	// fixture names the ticket that adds it. Archive import, terminals, the folder
-	// picker, ticket edits, queue dismissal and ticket tests are the host's own and
-	// are served (§5.4, §5.5, §6.3, §9, §14.3). image_reader is not served with no token
-	// configured, and says that (§5.6), and notebook with no notebook held (§5.7). The
-	// rest is the slice as the fixture declares it.
+	// picker, ticket edits, queue dismissal, ticket tests and binding a project are
+	// the host's own and are served (§5.4, §5.5, §5.10, §6.3, §9, §14.3).
+	// image_reader is not served with no token configured, and says that (§5.6),
+	// and notebook with no notebook held (§5.7). The rest is the slice as the
+	// fixture declares it.
 	fixtureReasons := map[string]any{}
 	for _, c := range slice["capabilities"].([]any) {
 		fixtureReasons[c.(map[string]any)["id"].(string)] = c.(map[string]any)["reason"]
@@ -629,7 +630,7 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 				t.Errorf("unprobed %s = %v", c["id"], c)
 			}
 			c["reason"] = fixtureReasons[c["id"].(string)]
-		case "archive", "terminals", "folders", "ticket_edit", "queue_dismiss", "ticket_test":
+		case "archive", "terminals", "folders", "ticket_edit", "queue_dismiss", "ticket_test", projectBindCapability:
 			if c["state"] != "served" || c["reason"] != nil {
 				t.Errorf("%s = %v", c["id"], c)
 			}

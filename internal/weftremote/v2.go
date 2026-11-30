@@ -33,8 +33,8 @@ type capability struct {
 // cleanup and trial_launch are gated by the worker probe instead
 // (workerGate), image_reader by the host's configuration and Keychain, and
 // notebook by whether the host holds an observer's notebook;
-// archive import, terminals, the folder picker, ticket edits, queue dismissal
-// and ticket tests are the host's alone and served.
+// archive import, terminals, the folder picker, ticket edits, queue dismissal,
+// ticket tests and binding a project are the host's alone and served.
 var developmentalCapabilities = []capability{
 	{ID: "dashboard"},
 	{ID: "catalog"},
@@ -56,6 +56,7 @@ var developmentalCapabilities = []capability{
 	{ID: "trial_launch"},
 	{ID: imageReaderCapability},
 	{ID: notebookCapability},
+	{ID: projectBindCapability},
 }
 
 // notServedRoutes maps each route of a not-served capability (§3, §4.3) to
@@ -77,6 +78,7 @@ var notServedRoutes = []struct {
 	{http.MethodGet, regexp.MustCompile(`^/v2/image-reader$`), imageReaderCapability},
 	{http.MethodGet, regexp.MustCompile(`^/v2/observers(/[^/]+/[^/]+/entries(/[^/]+)?)?$`), notebookCapability},
 	{http.MethodPost, regexp.MustCompile(`^/v2/observers/[^/]+/[^/]+/entries(/[^/]+/(revise|retire|observations|corrections))?$`), notebookCapability},
+	{http.MethodPost, projectBind, projectBindCapability},
 }
 
 // Each route answers its version's errors; §2.5 names the versions this host
@@ -169,6 +171,8 @@ func (s *Service) serveV2(w http.ResponseWriter, r *http.Request, path string) {
 		s.handleDashboard(w)
 	case r.Method == http.MethodGet && path == "/v2/projects":
 		s.handleProjects(w)
+	case r.Method == http.MethodPost && projectBind.MatchString(path):
+		s.handleProjectBind(w, r, projectBind.FindStringSubmatch(path)[1])
 	case r.Method == http.MethodGet && path == "/v2/tickets":
 		s.handleCatalogTickets(w, r.URL.Query().Get("project"))
 	case r.Method == http.MethodPost && ticketEdit.MatchString(path):

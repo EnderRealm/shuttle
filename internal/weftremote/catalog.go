@@ -53,6 +53,9 @@ type catalogProject struct {
 	Tickets      []*ticket.Ticket
 	Revision     int64
 	digest       string
+	// tkPath is the project's path in tk's config.yaml, which only a bind
+	// reads (§5.10).
+	tkPath string
 }
 
 // catalog is one complete tk read: every registered project with its tickets,
@@ -121,6 +124,7 @@ func (s *Service) readCatalog() (*catalog, error) {
 			continue
 		}
 		p := bindProject(name, s.cfg.Weft.Repositories[name], homes)
+		p.tkPath = cfg.Projects[name].Path
 		p.Tickets = byNamespace[name]
 		ticket.SortByStatusPriorityID(p.Tickets)
 		if p.State == projectAvailable && len(p.Tickets) == 0 {
@@ -166,7 +170,8 @@ func snapshotProblems(snap *ticket.Snapshot) []string {
 }
 
 // repositoriesKey is shuttle's config.json key that binds each hosted project
-// to its checkout; tk's own path for the project is never consulted.
+// to its checkout. tk's own path for the project is never used as the
+// binding; a bind reads it only for the origin it clones (§5.10).
 const repositoriesKey = "weft.repositories"
 
 // bindProject resolves a weft.repositories binding to the checkout it names,
