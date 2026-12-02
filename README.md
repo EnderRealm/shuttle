@@ -130,7 +130,8 @@ file or launchd plist:
     "repositories": {"shuttle": "/Users/Shared/weft/repos/shuttle"},
     "agent_users": ["weftagent1", "weftagent2", "weftagent3"],
     "image_reader": {"origin": "https://folio.example.com", "keychain_item": "folio-image-reader-token"},
-    "folio": {"origin": "https://folio.example.com", "keychain_item": "folio-agent-token"}
+    "folio": {"origin": "https://folio.example.com", "keychain_item": "folio-agent-token"},
+    "report_intake": {"keychain_item": "snag-report-token"}
   }
 }
 ```
@@ -204,6 +205,19 @@ steps or its epic: the Observed groups, each exit criterion's question (asked of
 epic in the criterion's exact words), and the observer's latest reading of the epic's
 other questions as Where we are. A notebook that cannot be read is named once in the
 host log, and the books are served without it.
+
+`report_intake` (optional) names the login-Keychain generic password holding the
+report-only token snag's intake takes (snag's `docs/report-contract.md`), put there as
+above. `POST /snag/v1/reports` accepts that token and no other, the bearer token
+included, and every other route refuses it. The daemon reads the item at each report,
+and an item that holds the bearer token's value refuses every report. Unset, the
+intake refuses every report. A report is stored in the ledger and answered before
+anything else; then, outside every lock, its picture is uploaded to `folio` and one bug
+is filed in `backlog` in the project it names, with the picture as its `before` and
+the extra fields `report` (the report's id) and `report-state: grooming`. A report that
+cannot be filed yet — its project not on this host, Folio unreachable — is kept with
+why, named once in the host log, and tried again every minute. A report that fails a
+ticket in testing is stored and answered, and not filed as a bug.
 
 `release_root` (optional) is the directory weft's Studio builder writes its release
 to. When set, the service serves its regular files read-only at

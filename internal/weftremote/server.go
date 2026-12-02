@@ -107,6 +107,10 @@ type Service struct {
 	binder  Binder
 	bindsMu sync.Mutex
 	binds   map[string]chan struct{}
+	// reportWake wakes the report filer after a report is stored, and
+	// reportRetry is how often it tries again while a report is unfiled.
+	reportWake  chan struct{}
+	reportRetry time.Duration
 }
 
 func New(cfg *config.Config, store *ledger.Store, token, home string, logger *log.Logger) (*Service, error) {
@@ -150,7 +154,7 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 		home: home, log: logger, catalogPoll: 5 * time.Second, prunePoll: time.Hour, started: time.Now(),
 		folders: newFolderHandles(), terms: map[string]*terminalSession{}, books: newBookDocuments(),
 		notebooks: newBookNotebooks(), bookPushes: newBookPushes(), bookPushRetry: 15 * time.Second,
-		binds: map[string]chan struct{}{},
+		binds: map[string]chan struct{}{}, reportWake: make(chan struct{}, 1), reportRetry: time.Minute,
 	}
 	// Dispatch spawns segments through the supervisor, under the contract the
 	// worker probe found; each settled segment may free the slot and
@@ -200,6 +204,7 @@ func (s *Service) Serve(ctx context.Context, listener net.Listener) error {
 	go s.watchCatalog(ctx)
 	go s.watchRetention(ctx)
 	go s.pushBooks(ctx)
+	go s.fileReports(ctx)
 	// Waiting entries survive a restart (§12): dispatch resumes once the
 	// restart pass and Restart have run.
 	go s.dispatch()
@@ -225,6 +230,12 @@ func (s *Service) Serve(ctx context.Context, listener net.Listener) error {
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimSuffix(r.URL.Path, "/")
 	version, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	// The intake takes the report-only token and nothing else, and it is
+	// refused on every route below (snag report contract §5).
+	if path == snagReportsPath {
+		s.handleSnagReport(w, r)
+		return
+	}
 	if refusal := s.unauthorized(r); refusal != "" {
 		if version == "v1" {
 			s.writeError(w, http.StatusUnauthorized, "unauthorized", refusal)

@@ -246,7 +246,7 @@ func TestOpenMigratesSchemaSixToSeven(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := claimVisible(t, s, "demo/migrated-0001")
-	for _, stmt := range []string{`DROP TABLE weft_books`, `ALTER TABLE weft_catalog DROP COLUMN host_digest`,
+	for _, stmt := range []string{`DROP TABLE snag_reports`, `DROP TABLE weft_books`, `ALTER TABLE weft_catalog DROP COLUMN host_digest`,
 		`ALTER TABLE weft_segments DROP COLUMN agent_uid`, `ALTER TABLE weft_segments DROP COLUMN agent_user`,
 		`ALTER TABLE weft_runs DROP COLUMN host_cleanup_hold`,
 		`ALTER TABLE weft_entries DROP COLUMN dismissed`,
@@ -268,7 +268,7 @@ func TestOpenMigratesSchemaSixToSeven(t *testing.T) {
 	defer s.Close()
 	var version string
 	var digest sql.NullString
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "13" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "14" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	if err := s.db.QueryRow(`SELECT host_digest FROM weft_catalog WHERE project='demo'`).Scan(&digest); err != nil || !digest.Valid {
@@ -290,7 +290,7 @@ func TestSchemaTwelveMigratesToThirteen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range []string{`DROP TABLE weft_books`, `UPDATE schema_meta SET value='12' WHERE key='schema_version'`} {
+	for _, stmt := range []string{`DROP TABLE snag_reports`, `DROP TABLE weft_books`, `UPDATE schema_meta SET value='12' WHERE key='schema_version'`} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			t.Fatal(err)
 		}
@@ -301,7 +301,7 @@ func TestSchemaTwelveMigratesToThirteen(t *testing.T) {
 	}
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "13" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "14" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	for _, step := range []struct {

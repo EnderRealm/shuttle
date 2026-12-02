@@ -564,3 +564,24 @@ func TestLookupAccountReadsTheDirectory(t *testing.T) {
 		t.Fatal("an unknown account was read")
 	}
 }
+
+// weft.report_intake names the report-only token's Keychain item and never
+// holds the token itself.
+func TestLoadReportIntake(t *testing.T) {
+	intake := func(block string) string {
+		return strings.Replace(sampleConfig, `"segment_timeout_seconds": 21600,`,
+			`"segment_timeout_seconds": 21600, "report_intake": `+block+`,`, 1)
+	}
+	writeConfig(t, intake(`{"keychain_item": "snag-report-token"}`))
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if want := (ReportIntake{KeychainItem: "snag-report-token"}); c.Weft.ReportIntake != want {
+		t.Errorf("weft.report_intake = %+v", c.Weft.ReportIntake)
+	}
+	writeConfig(t, intake(`{"keychain_item": "snag-report-token", "token": "sekrit"}`))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), `unknown field "token"`) {
+		t.Errorf("inline token: Load = %v, want it refused", err)
+	}
+}

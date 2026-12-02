@@ -22,7 +22,9 @@ package ledger
 // schemaVersion 12: the uid each hosted pipeline segment's agent user resolved to.
 // schemaVersion 13: each book's revision and the frontier digest it was last
 // raised on (weft-service/v2 §6.4).
-const schemaVersion = 13
+// schemaVersion 14: the reports snag's intake stored, and how far each is
+// filed (snag report contract §3.2).
+const schemaVersion = 14
 
 // schemaSQL is the schema-2 DDL: §6 plus weft-remote/v1. IF NOT EXISTS
 // throughout because migrate applies it to a fresh database and to a schema-2
@@ -393,6 +395,19 @@ ALTER TABLE weft_segments ADD COLUMN agent_uid INTEGER;
 const weftBooksSQL = `
 CREATE TABLE weft_books (
   epic TEXT PRIMARY KEY, revision INTEGER NOT NULL, digest TEXT NOT NULL
+);
+`
+
+// snagReportsSQL is schema 14: snag_reports, each report the intake stored,
+// keyed by the report's id. body is the request body as received, kept until
+// the report's ticket is groomed; received_at is the first answer's
+// (snag report contract §4). image_id and image_url are the picture once Folio
+// hosts it, ticket the bug once filed, and reason why the last attempt to file
+// it stopped short; all are NULL until then.
+const snagReportsSQL = `
+CREATE TABLE snag_reports (
+  id TEXT PRIMARY KEY, body BLOB NOT NULL, received_at TEXT NOT NULL,
+  image_id TEXT, image_url TEXT, ticket TEXT, reason TEXT
 );
 `
 

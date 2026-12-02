@@ -136,6 +136,9 @@ type Weft struct {
 	// §5.9). Unset, no document is read and every book is served with its
 	// tickets not yet placed.
 	Folio Folio `json:"folio,omitzero"`
+	// ReportIntake is the token snag's report intake takes (snag report
+	// contract §5). Unset, the intake refuses every report.
+	ReportIntake ReportIntake `json:"report_intake,omitzero"`
 }
 
 // Export is where `shuttle state export` copies the run state: an absolute
@@ -155,6 +158,12 @@ type ImageReader struct {
 // together or not at all.
 type Folio struct {
 	Origin       string `json:"origin"`
+	KeychainItem string `json:"keychain_item"`
+}
+
+// ReportIntake is the Keychain item holding the report-only token: it files
+// reports at the intake and is refused on every other route.
+type ReportIntake struct {
 	KeychainItem string `json:"keychain_item"`
 }
 
