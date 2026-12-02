@@ -31,6 +31,10 @@ var agentsCmd = &cobra.Command{
 		}
 		now := time.Now()
 		for _, d := range defs {
+			if d.OnReport() {
+				fmt.Printf("%s\ton report\n", d.Name)
+				continue
+			}
 			slot, err := d.NextSlot(now)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)

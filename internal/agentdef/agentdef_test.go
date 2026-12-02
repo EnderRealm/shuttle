@@ -235,6 +235,26 @@ func TestLoadValidation(t *testing.T) {
 			want:     []string{"outputs.ticket_note", "reserved for a future phase"},
 		},
 		{
+			name:     "report trigger beside a cron trigger",
+			manifest: replace(t, `{ "kind": "cron", "expression": "30 4 * * *", "timezone": "America/Los_Angeles" }`, `{ "kind": "cron", "expression": "30 4 * * *", "timezone": "America/Los_Angeles" }, { "kind": "report" }`),
+			want:     []string{"triggers", "only trigger"},
+		},
+		{
+			name:     "report trigger with an expression",
+			manifest: replace(t, `{ "kind": "cron", "expression": "30 4 * * *", "timezone": "America/Los_Angeles" }`, `{ "kind": "report", "expression": "30 4 * * *" }`),
+			want:     []string{"triggers[0]", "no expression or timezone"},
+		},
+		{
+			name:     "report trigger without outputs.groom",
+			manifest: replace(t, `{ "kind": "cron", "expression": "30 4 * * *", "timezone": "America/Los_Angeles" }`, `{ "kind": "report" }`),
+			want:     []string{"outputs.groom", "required"},
+		},
+		{
+			name:     "outputs.groom on a cron agent",
+			manifest: replace(t, `"email": { "max": 1 },`, `"email": { "max": 1 }, "groom": {},`),
+			want:     []string{"outputs.groom", "only an agent with a \"report\" trigger"},
+		},
+		{
 			name:     "reserved output memory",
 			manifest: replace(t, `"email": { "max": 1 },`, `"email": { "max": 1 }, "memory": { "max": 1 },`),
 			want:     []string{"outputs.memory", "reserved for a future phase"},

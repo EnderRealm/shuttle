@@ -280,6 +280,22 @@ func TestTick(t *testing.T) {
 	}
 }
 
+// A report-triggered agent has no slot: a tick records nothing for it and
+// launches nothing, and fails on nothing either.
+func TestTickPassesOverAReportTriggeredAgent(t *testing.T) {
+	groomer := agent("groomer", agentdef.Trigger{Kind: agentdef.TriggerKindReport})
+	h := newHarness(t, "2026-09-02T04:36:00-07:00", groomer)
+	h.sched.Launch = func(d *agentdef.Definition, run *ledger.Run) error {
+		t.Fatalf("launched %s for a report-triggered agent", run.ID)
+		return nil
+	}
+	h.tickAt(t, "2026-09-02T04:36:00-07:00")
+	h.tickAt(t, "2026-09-03T04:36:00-07:00")
+	if rows := h.ledgerRows(t); len(rows) != 0 {
+		t.Fatalf("ledger rows = %v, want none", rows)
+	}
+}
+
 func TestTickLaunchesAClaimedRun(t *testing.T) {
 	def := agent("daily", cronTrigger("30 4 * * *", "America/Los_Angeles"))
 	h := newHarness(t, "2026-09-02T04:36:00-07:00", def)

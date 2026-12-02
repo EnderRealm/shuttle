@@ -20,6 +20,10 @@ const (
 	manifestFile = "agent.json"
 )
 
+// TriggerKindReport is the trigger of an agent that runs for a filed report,
+// once its ticket is filed, rather than on a schedule.
+const TriggerKindReport = "report"
+
 // cronParser accepts exactly the five standard fields. cron.ParseStandard is
 // deliberately not used: it also accepts @daily-style descriptors, which the
 // §4.1 schema does not allow.
@@ -71,7 +75,12 @@ type Input struct {
 type Outputs struct {
 	Email *EmailOutput `json:"email"`
 	File  *FileOutput  `json:"file"`
+	Groom *GroomOutput `json:"groom"`
 }
+
+// GroomOutput is a report-triggered agent's one output: out/groom.json, which
+// the harness validates and writes to the report's ticket. It takes no keys.
+type GroomOutput struct{}
 
 type EmailOutput struct {
 	Max int `json:"max"`
@@ -177,6 +186,12 @@ func LoadAll(agentsDir string) ([]*Definition, error) {
 		defs = append(defs, def)
 	}
 	return defs, errors.Join(errs...)
+}
+
+// OnReport is whether the agent runs for a filed report rather than on a
+// schedule: validation makes a report trigger an agent's only one.
+func (d *Definition) OnReport() bool {
+	return len(d.Manifest.Triggers) == 1 && d.Manifest.Triggers[0].Kind == TriggerKindReport
 }
 
 // NextSlot returns the earliest slot strictly after the given time across the

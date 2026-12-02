@@ -22,10 +22,12 @@ const (
 	StatusSkipped   = "skipped"
 )
 
-// Trigger kinds, §5.
+// Trigger kinds, §5. A report run is a groomer run the report filer launched
+// for a filed report; one launched by hand is manual.
 const (
 	TriggerCron   = "cron"
 	TriggerManual = "manual"
+	TriggerReport = "report"
 )
 
 // Skip reasons, §5.

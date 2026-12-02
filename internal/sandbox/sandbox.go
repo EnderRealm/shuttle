@@ -47,6 +47,7 @@ type Options struct {
 	PATH           string   // the baked PATH, for Check's own child
 	AllowedDomains []string // manifest sandbox.allowed_domains, appended to APIHost
 	DeniedRead     []string // additional harness-private paths outside RunDir
+	AllowRead      []string // absolute paths outside RunDir re-allowed beneath the denied ones, e.g. a groom run's app repository
 }
 
 // ProfilePath is the generated profile, which Launcher's argv names (§7.2).
@@ -133,6 +134,7 @@ func ProfileJSON(o Options) ([]byte, error) {
 		},
 	}
 	p.Filesystem.DenyRead = append(p.Filesystem.DenyRead, o.DeniedRead...)
+	p.Filesystem.AllowRead = append(p.Filesystem.AllowRead, o.AllowRead...)
 	return json.MarshalIndent(p, "", "  ")
 }
 
@@ -275,6 +277,11 @@ func requireLaunchable(o Options) error {
 		// is every host there is, which is the network section not applying.
 		if d == "*" {
 			return fmt.Errorf("sandbox.allowed_domains: %q would allow every host", d)
+		}
+	}
+	for _, path := range o.AllowRead {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return fmt.Errorf("sandbox allowed read path %q is not absolute and clean", path)
 		}
 	}
 	for _, path := range o.DeniedRead {

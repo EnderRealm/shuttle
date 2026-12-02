@@ -54,6 +54,12 @@ only at the next daemon start, and until then that agent's slots skip on overlap
 Claimed slots execute through the same §7 pipeline as shuttle run, with at most
 two run workers active across agents.
 
+When the weft service files a report, the daemon launches the report-triggered
+agent (agents/groomer) for it, one groom at a time and apart from the filing:
+the run rewrites the report's ticket and leaves it in backlog. A failed groom
+leaves the ticket as filed and is tried again every minute, at most three runs
+per report; shuttle groom <report-id> runs another by hand.
+
 When an observer registration names held_notebook, the daemon also serves the
 observer door that shuttle observer calls (docs/observer-contract.md §12), at
 $SHUTTLE_OBSERVER_SOCKET or /Users/Shared/weft/observer/door.sock, logging
@@ -157,6 +163,13 @@ exits 1 without printing it a second time; shuttle status shows the record.`,
 			}
 			service.SetAgents(sched.Defs)
 			service.SetBinder(routeBind)
+			if groomer := reportGroomer(sched.Defs); groomer != nil {
+				service.SetGroomer(func(ctx context.Context, reportID string) (string, error) {
+					return pipeline.GroomReport(ctx, groomer, reportID, ledger.TriggerReport, sched.Claim)
+				})
+			} else if cfg.Weft.ReportIntake.KeychainItem != "" {
+				logger.Print("snag groom: no report-triggered agent is loaded, so filed reports stay in grooming")
+			}
 			// weft-service/v2 §12 steps 3, 4, 5 and 7, after the restart pass above
 			// (step 1) and before the listener accepts or anything dispatches.
 			if err := service.Restart(); err != nil {

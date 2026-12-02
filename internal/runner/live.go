@@ -225,6 +225,9 @@ func (p *Pipeline) executeRuntime(
 	if def.Manifest.Observer != nil {
 		runtimeOptions.ReadRoots = []string{filepath.Join(run.Dir, "inputs")}
 	}
+	if preflight.Repository != "" {
+		runtimeOptions.ExtraReadRoots = []string{preflight.Repository}
+	}
 	run.record.Argv, err = claude.Argv(runtimeOptions)
 	if err != nil {
 		return nil, ledger.Result{}, record, failure.Preflight, err

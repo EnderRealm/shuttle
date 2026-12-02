@@ -356,7 +356,7 @@ func TestSchemaSevenMigratesToEight(t *testing.T) {
 	}
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "14" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "15" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	got, err := s.GetWeftRun(run.ID)
@@ -386,7 +386,7 @@ func TestSchemaElevenMigratesToTwelve(t *testing.T) {
 	s = reopenAtEleven(t, s, path)
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "14" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "15" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	got, err := s.GetWeftRun(run.ID)

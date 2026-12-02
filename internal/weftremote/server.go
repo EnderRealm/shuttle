@@ -111,6 +111,14 @@ type Service struct {
 	// reportRetry is how often it tries again while a report is unfiled.
 	reportWake  chan struct{}
 	reportRetry time.Duration
+	// groomer is the groom the filer launches for each filed report, and
+	// groomWake wakes the groom worker once a report is filed; it retries a
+	// failed groom every reportRetry. groomReasons is the reason last logged
+	// for each report whose groom stopped before claiming a run, which only
+	// the groom worker reads and writes.
+	groomer      Groomer
+	groomWake    chan struct{}
+	groomReasons map[string]string
 }
 
 func New(cfg *config.Config, store *ledger.Store, token, home string, logger *log.Logger) (*Service, error) {
@@ -155,6 +163,7 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 		folders: newFolderHandles(), terms: map[string]*terminalSession{}, books: newBookDocuments(),
 		notebooks: newBookNotebooks(), bookPushes: newBookPushes(), bookPushRetry: 15 * time.Second,
 		binds: map[string]chan struct{}{}, reportWake: make(chan struct{}, 1), reportRetry: time.Minute,
+		groomWake: make(chan struct{}, 1), groomReasons: map[string]string{},
 	}
 	// Dispatch spawns segments through the supervisor, under the contract the
 	// worker probe found; each settled segment may free the slot and
@@ -205,6 +214,9 @@ func (s *Service) Serve(ctx context.Context, listener net.Listener) error {
 	go s.watchRetention(ctx)
 	go s.pushBooks(ctx)
 	go s.fileReports(ctx)
+	if s.groomer != nil {
+		go s.groomReports(ctx)
+	}
 	// Waiting entries survive a restart (§12): dispatch resumes once the
 	// restart pass and Restart have run.
 	go s.dispatch()

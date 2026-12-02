@@ -24,6 +24,7 @@ import (
 	"shuttle/internal/config"
 	"shuttle/internal/ledger"
 	"shuttle/internal/provider/tkconfig"
+	"shuttle/internal/runner"
 )
 
 // snag's report intake (snag report contract): a sender posts a report with
@@ -48,11 +49,13 @@ const (
 )
 
 // The extra fields a filed report's ticket is marked with: the report's id
-// and where the report stands, filed in reportStateGrooming.
+// and where the report stands, filed in reportStateGrooming and moved to
+// reportStateGroomed by the groom that rewrites it (runner.GroomReport).
 const (
-	reportField         = "report"
-	reportStateField    = "report-state"
-	reportStateGrooming = "grooming"
+	reportField         = runner.ReportField
+	reportStateField    = runner.ReportStateField
+	reportStateGrooming = runner.ReportStateGrooming
+	reportStateGroomed  = runner.ReportStateGroomed
 )
 
 var (
@@ -472,6 +475,10 @@ func (s *Service) fileStoredReports() bool {
 			continue
 		}
 		s.log.Printf("snag report host=%s: report %s filed in project %s", s.hostID, stored.ID, report.Fields.Project)
+		select {
+		case s.groomWake <- struct{}{}:
+		default:
+		}
 	}
 	return done
 }

@@ -35,7 +35,7 @@ func TestSchemaNineMigratesToTen(t *testing.T) {
 	}
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "14" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "15" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	q, err := s.WeftQueue(time.Now().Add(-time.Hour))

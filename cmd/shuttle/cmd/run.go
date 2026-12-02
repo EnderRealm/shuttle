@@ -30,6 +30,7 @@ var (
 
 type claimedPipeline interface {
 	Run(context.Context, *agentdef.Definition, *ledger.Run, runner.Options) (*runner.RunResult, error)
+	GroomReport(ctx context.Context, def *agentdef.Definition, reportID, trigger string, claim runner.GroomClaim) (string, error)
 }
 
 var buildPipeline = newPipeline
@@ -186,6 +187,9 @@ func findDef(defs []*agentdef.Definition, name string) (*agentdef.Definition, er
 // the same day; a day that has not happened has no window for the providers to
 // derive (§8.1), so it is refused rather than reported over nothing.
 func resolveSlot(def *agentdef.Definition, now time.Time) (time.Time, error) {
+	if def.OnReport() {
+		return time.Time{}, fmt.Errorf("agent %s has no slot: it runs for a filed report, which shuttle groom <report-id> launches", def.Name)
+	}
 	var (
 		at  time.Time
 		err error

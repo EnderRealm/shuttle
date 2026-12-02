@@ -219,6 +219,24 @@ cannot be filed yet — its project not on this host, Folio unreachable — is k
 why, named once in the host log, and tried again every minute. A report that fails a
 ticket in testing is stored and answered, and not filed as a bug.
 
+Once a report is filed, the daemon launches the report-triggered agent
+(`agents/groomer`) for it, one groom at a time and apart from the filing, which never
+waits on it. The run is claimed through the same gate as every other agent's (one run at a
+time, the agent's pause, the daily limits), so a paused or capped groomer waits
+without spending a report's attempts. It is sandboxed, budgeted and ledgered like any
+other, with trigger `report`: it reads the picture, the words and recorded fields, and
+the project's repository from tk's config, and writes `out/groom.json`. Shuttle checks that file
+strictly and rewrites the ticket from it: the title, the why as its description, the
+criteria (with their `test:` and `verify:` lines) as its acceptance, the assumptions as
+its design, and `report-state: groomed` with `report-groomed-at`. Nothing else on the
+ticket changes, and it stays in `backlog`. A groom that fails before writing the ticket
+leaves it as filed in `report-state: grooming` and shows as a failed run in `shuttle
+status`; one that fails after writing it is recorded from the ticket on the next pass.
+A failed groom is tried again every minute, up to three runs per report, and then named
+once in the host log. `shuttle groom <report-id>` runs another by hand whatever the
+count. Each groom's launch and outcome are logged by report and run id, never the words
+or the picture.
+
 `release_root` (optional) is the directory weft's Studio builder writes its release
 to. When set, the service serves its regular files read-only at
 `/releases/weft/<file>` (e.g. `manifest.json`), behind the same bearer token as

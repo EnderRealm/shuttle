@@ -58,6 +58,10 @@ type Scheduler struct {
 func (s *Scheduler) Tick() error {
 	var errs []error
 	for _, def := range s.Defs {
+		// A report-triggered agent has no slot; the report filer launches it.
+		if def.OnReport() {
+			continue
+		}
 		if err := s.tickAgent(def); err != nil {
 			errs = append(errs, fmt.Errorf("agent %s: %w", def.Name, err))
 		}

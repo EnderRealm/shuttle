@@ -23,6 +23,7 @@ var tmpRootHelpers = map[string]string{
 	"internal/runner/preflight_test.go":      "preflightFixture",
 	"internal/runner/live_test.go":           "newLiveFixture",
 	"internal/weftremote/queue_test.go":      "newQueueHost",
+	"internal/weftremote/groom_test.go":      "newGroomHost",
 	"internal/weftremote/supervisor_test.go": "newSupervisorFixture",
 	"internal/sandbox/sandbox_test.go":       "shortRunDir",
 }

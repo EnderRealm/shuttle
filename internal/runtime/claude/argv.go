@@ -36,6 +36,7 @@ type Options struct {
 	MaxBudgetUSD   float64
 	Tools          []string
 	ReadRoots      []string // optional tool-visible roots; defaults to RunDir
+	ExtraReadRoots []string // optional absolute roots outside RunDir the read tools also reach, e.g. a groom run's app repository
 	TimeoutSeconds int
 	APIKey         string
 	Prompt         string // the rendered prompt.md text
@@ -175,6 +176,7 @@ func toolRules(o Options, tool string) ([]string, bool) {
 		if len(roots) == 0 {
 			roots = []string{o.RunDir}
 		}
+		roots = append(slices.Clone(roots), o.ExtraReadRoots...)
 		rules := make([]string, 0, len(roots))
 		for _, root := range roots {
 			rules = append(rules, fmt.Sprintf("Read(/%s/**)", root))
@@ -230,6 +232,11 @@ func requireLaunchable(o Options) error {
 		rel, err := filepath.Rel(o.RunDir, root)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("read root %q is outside run dir %q", root, o.RunDir)
+		}
+	}
+	for _, root := range o.ExtraReadRoots {
+		if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+			return fmt.Errorf("extra read root %q is not an absolute clean path", root)
 		}
 	}
 	if o.MaxTurns <= 0 {

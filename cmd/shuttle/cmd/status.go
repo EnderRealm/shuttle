@@ -255,13 +255,16 @@ func (r *statusReport) readAgents() error {
 		if fatal == nil {
 			fatal = agent.RowError.error
 		}
-		next, err := def.NextSlot(now)
-		if err != nil {
-			agent.NextSlotError = readError{err}
-			r.failed = true
-		} else {
-			fires := next.Add(schedule.Jitter(def.Name))
-			agent.NextSlot, agent.FiresAt = &next, &fires
+		// A report-triggered agent has no slot: it runs when a report is filed.
+		if !def.OnReport() {
+			next, err := def.NextSlot(now)
+			if err != nil {
+				agent.NextSlotError = readError{err}
+				r.failed = true
+			} else {
+				fires := next.Add(schedule.Jitter(def.Name))
+				agent.NextSlot, agent.FiresAt = &next, &fires
+			}
 		}
 		runs, err := r.store.Runs(def.Name, 1)
 		if err != nil {
@@ -293,9 +296,12 @@ func (r *statusReport) printAgents() {
 		if *agent.Paused {
 			paused = "paused (" + nullOr(agent.PausedReason.NullString) + ")"
 		}
-		fmt.Printf("%s\tnext %s (fires %s)\tlast %s\tstreak %d\t%s\n",
-			escapeControl(agent.Name), agent.NextSlot.Format("2006-01-02 15:04:05 MST"),
-			agent.FiresAt.Format("15:04:05"), lastOutcome(agent), *agent.FailureStreak, paused)
+		next := "next on report"
+		if agent.NextSlot != nil {
+			next = fmt.Sprintf("next %s (fires %s)", agent.NextSlot.Format("2006-01-02 15:04:05 MST"), agent.FiresAt.Format("15:04:05"))
+		}
+		fmt.Printf("%s\t%s\tlast %s\tstreak %d\t%s\n",
+			escapeControl(agent.Name), next, lastOutcome(agent), *agent.FailureStreak, paused)
 	}
 }
 

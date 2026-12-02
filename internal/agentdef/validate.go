@@ -53,10 +53,15 @@ func (m *Manifest) validate(dirName string) error {
 	if len(m.Triggers) == 0 {
 		return errors.New("triggers: at least one trigger is required")
 	}
+	onReport := false
 	for i, t := range m.Triggers {
 		if err := t.validate(i); err != nil {
 			return err
 		}
+		onReport = onReport || t.Kind == TriggerKindReport
+	}
+	if err := m.validateReport(onReport); err != nil {
+		return err
 	}
 	for i, in := range m.Inputs {
 		if !slices.Contains(AllowedProviders, in.Provider) {
@@ -76,6 +81,31 @@ func (m *Manifest) validate(dirName string) error {
 		return err
 	}
 	return m.Sandbox.validate()
+}
+
+// validateReport ties a report trigger to outputs.groom both ways: a
+// report-triggered agent grooms the report's ticket and writes nothing else,
+// and only such an agent grooms.
+func (m *Manifest) validateReport(onReport bool) error {
+	if !onReport {
+		if m.Outputs.Groom != nil {
+			return fmt.Errorf("outputs.groom: only an agent with a %q trigger grooms", TriggerKindReport)
+		}
+		return nil
+	}
+	switch {
+	case len(m.Triggers) != 1:
+		return fmt.Errorf("triggers: a %q trigger is the agent's only trigger", TriggerKindReport)
+	case m.Outputs.Groom == nil:
+		return fmt.Errorf("outputs.groom: required by a %q trigger", TriggerKindReport)
+	case m.Outputs.Email != nil || m.Outputs.File != nil:
+		return fmt.Errorf("outputs: an agent with a %q trigger writes outputs.groom alone", TriggerKindReport)
+	case len(m.Inputs) != 0:
+		return fmt.Errorf("inputs: an agent with a %q trigger reads the report the harness writes, not input providers", TriggerKindReport)
+	case m.Observer != nil:
+		return fmt.Errorf("observer: an agent with a %q trigger is not an observer", TriggerKindReport)
+	}
+	return nil
 }
 
 func (r *Runtime) validate() error {
@@ -115,8 +145,15 @@ func (t *Trigger) validate(i int) error {
 	if slices.Contains(reservedTriggerKinds, t.Kind) {
 		return fmt.Errorf("triggers[%d].kind: %q is reserved for a future phase", i, t.Kind)
 	}
+	if t.Kind == TriggerKindReport {
+		// A report trigger fires for a filed report, never on a clock.
+		if t.Expression != "" || t.Timezone != "" {
+			return fmt.Errorf("triggers[%d]: a %q trigger takes no expression or timezone", i, TriggerKindReport)
+		}
+		return nil
+	}
 	if t.Kind != triggerKindCron {
-		return fmt.Errorf("triggers[%d].kind: must be %q, got %q", i, triggerKindCron, t.Kind)
+		return fmt.Errorf("triggers[%d].kind: must be %q or %q, got %q", i, triggerKindCron, TriggerKindReport, t.Kind)
 	}
 	// robfig/cron strips a TZ=/CRON_TZ= prefix before counting fields, so such
 	// a prefix would smuggle a zone past triggers[].timezone, and one with no

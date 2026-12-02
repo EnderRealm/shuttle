@@ -24,7 +24,9 @@ package ledger
 // raised on (weft-service/v2 §6.4).
 // schemaVersion 14: the reports snag's intake stored, and how far each is
 // filed (snag report contract §3.2).
-const schemaVersion = 14
+// schemaVersion 15: how many times each report's ticket was groomed, and when
+// a groom wrote it.
+const schemaVersion = 15
 
 // schemaSQL is the schema-2 DDL: §6 plus weft-remote/v1. IF NOT EXISTS
 // throughout because migrate applies it to a fresh database and to a schema-2
@@ -409,6 +411,14 @@ CREATE TABLE snag_reports (
   id TEXT PRIMARY KEY, body BLOB NOT NULL, received_at TEXT NOT NULL,
   image_id TEXT, image_url TEXT, ticket TEXT, reason TEXT
 );
+`
+
+// snagGroomSQL is schema 15: groom_attempts counts the groomer runs launched
+// for the report's ticket, which bounds the filer's retries, and groomed_at is
+// when one wrote the ticket, NULL until then.
+const snagGroomSQL = `
+ALTER TABLE snag_reports ADD COLUMN groom_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE snag_reports ADD COLUMN groomed_at TEXT;
 `
 
 // weftAgentUIDBackfillKey is the schema_meta row the migration to schema 12

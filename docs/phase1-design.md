@@ -147,11 +147,32 @@ alias or full name passed through to `--model`; `max_budget_usd` is required and
 positive; `timeout_seconds` is required, positive and at most 3600; `tools` is a
 non-empty subset of `Read, Glob, Grep, Write` (no `Bash`, no `WebFetch`, no `WebSearch`
 in phase 1; the monitor agent adds them in phase 3 behind the sandbox domain list);
-at least one trigger; `expression` is five-field cron; `timezone` is an IANA name;
+at least one trigger; `kind` is `cron` or `report` (`event` and `fire` are reserved);
+a cron `expression` is five-field cron and its `timezone` an IANA name;
 every `provider` is registered; `outputs.email.max` is 0 or 1; `outputs.file.dir` is a
 single path segment; `sandbox.kind` is `srt` (there is no `none`; running without a
 sandbox is `shuttle run --unsafe-no-sandbox`, a CLI flag for debugging, never a
 manifest value).
+
+A `report` trigger takes no expression or timezone and is the agent's only trigger: the
+agent (`agents/groomer`) runs for a snag report once the weft service has filed it, never
+on a clock, so the scheduler passes it over and its run has no window and runs in UTC. It
+requires `outputs.groom` (`{}`), which no other agent may declare, and no email, file,
+inputs or observer. The run reads the picture, the words and recorded fields, and the
+project's repository from tk's config, which the sandbox and the read rules open beside
+the run directory; it writes `out/groom.json` (`title`, `why`, `criteria` each with an
+optional `test` or `verify`, `assumptions`) and nothing else. The harness refuses any
+other key, a missing one, a blank title or why, or no criterion, and rewrites the ticket
+through `pkg/ticket.Mutate` while it is still the report's in `report-state: grooming`:
+title, description (the why), acceptance (the criteria), design (the assumptions) and
+`report-state: groomed` with `report-groomed-at`; never its status or any other field.
+`outputs.groom` is not the reserved `ticket_create` or `ticket_note` (§16): it writes one
+existing ticket the harness names. Each groom is claimed through the §5 gate (overlap,
+pause, daily limits); a skip spends none of the report's attempts. A failed groom leaves
+the ticket as filed; the filer retries it every minute up to three runs per report
+(`snag_reports.groom_attempts`), and `shuttle groom <report-id>` runs one by hand
+whatever the count. A ticket a groom wrote before its run failed is recorded from the
+ticket on the next pass, without a run.
 
 Recipients are not in the manifest. The manifest says "this agent may send one
 email"; `config.json` says to whom. A prompt cannot change where mail goes.
@@ -223,7 +244,8 @@ missing-file error.
 ## 5. Scheduler
 
 One goroutine in `shuttle daemon`, ticking every 60 seconds, plus one immediate tick
-at startup. Per tick, per agent, per cron trigger:
+at startup. A report-triggered agent (§4.1) is never scheduled. Per tick, per agent, per
+cron trigger:
 
 1. Compute the slots due since the agent's `last_fired_slot` (from the ledger) using
    `cron.Next` iterated in the trigger's timezone. A slot is a wall-clock instant; the
@@ -309,7 +331,7 @@ CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE runs (
   id              TEXT PRIMARY KEY,      -- <agent>-<YYYYMMDD-HHMMSS>-<4 hex>
   agent           TEXT NOT NULL,
-  trigger_kind    TEXT NOT NULL,         -- cron | manual
+  trigger_kind    TEXT NOT NULL,         -- cron | manual | report
   scheduled_for   TEXT NOT NULL,         -- the slot, RFC3339 with offset
   claimed_at      TEXT NOT NULL,
   started_at      TEXT,

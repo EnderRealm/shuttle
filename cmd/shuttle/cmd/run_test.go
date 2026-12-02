@@ -26,6 +26,10 @@ func (f pipelineFunc) Run(ctx context.Context, def *agentdef.Definition, run *le
 	return f(ctx, def, run, opts)
 }
 
+func (f pipelineFunc) GroomReport(context.Context, *agentdef.Definition, string, string, runner.GroomClaim) (string, error) {
+	return "", errors.New("the stub pipeline grooms nothing")
+}
+
 func stubCompletedPipeline(t *testing.T) {
 	stubPipeline(t, nil)
 }

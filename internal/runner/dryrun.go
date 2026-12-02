@@ -144,15 +144,21 @@ func prepare(def *agentdef.Definition, slot time.Time, id, trigger string, dryRu
 	if len(def.Manifest.Triggers) == 0 {
 		return nil, fmt.Errorf("%s: triggers: none", def.Dir)
 	}
-	// The window is resolved in the agent's own zone, which is the first
-	// trigger's, so the day the report covers is the day the operator scheduled.
-	loc, err := time.LoadLocation(def.Manifest.Triggers[0].Timezone)
-	if err != nil {
-		return nil, fmt.Errorf("%s: triggers[0].timezone: %w", def.Dir, err)
-	}
-	day, err := provider.Resolve(provider.WindowPreviousDay, slot, loc)
-	if err != nil {
-		return nil, err
+	// A report-triggered run covers the report it is handed, not a day, so it
+	// has no window and runs in UTC.
+	loc := time.UTC
+	var day provider.Window
+	if !def.OnReport() {
+		// The window is resolved in the agent's own zone, which is the first
+		// trigger's, so the day the report covers is the day the operator
+		// scheduled.
+		var err error
+		if loc, err = time.LoadLocation(def.Manifest.Triggers[0].Timezone); err != nil {
+			return nil, fmt.Errorf("%s: triggers[0].timezone: %w", def.Dir, err)
+		}
+		if day, err = provider.Resolve(provider.WindowPreviousDay, slot, loc); err != nil {
+			return nil, err
+		}
 	}
 
 	if filepath.Base(id) != id {

@@ -17,7 +17,7 @@ Usage: shuttle <command> [args]
 
 Implemented: 'version', 'agents', 'daemon', 'status', 'runs', 'show', 'ack',
 'preflight', 'pause', 'resume', 'install', 'uninstall', 'deliver', 'reconcile',
-'updater', 'weft', 'observer', 'state' and 'run'.
+'updater', 'weft', 'observer', 'state', 'run' and 'groom'.
 Manual and daemon claims execute the same retained, sandboxed pipeline; --dry-run
 stops after inputs and prompt. The rest is the phase 1 surface (docs/phase1-design.md §12) that the
 remaining phase 1 tickets fill in.
@@ -31,6 +31,8 @@ Runs:
   show <run-id>                One run's ledger row
   reconcile <run-id>           Resume a failed observer run's notebook and
                                  ticket actions from their recorded stage
+  groom <report-id>            Groom a filed report's ticket again, whatever
+                                 its attempts
   agents                       Load and validate every definition
   preflight                    The per-run checks without a run
 
