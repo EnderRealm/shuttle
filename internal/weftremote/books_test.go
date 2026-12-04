@@ -826,3 +826,126 @@ func TestBookListWaitsOnOtherBooks(t *testing.T) {
 		t.Fatalf("book_not_found = %q, want %q", message, notFound.Error.Message)
 	}
 }
+
+// summaries is the ticket's summary as the project's listing serves it and as
+// its detail does.
+func (s *studio) summaries(id string) map[string]map[string]any {
+	s.t.Helper()
+	project, _, _ := strings.Cut(id, "/")
+	served := map[string]map[string]any{"detail": s.get("/v2/tickets/" + id)["ticket"].(map[string]any)}
+	for _, row := range s.get("/v2/tickets?project=" + project)["tickets"].([]any) {
+		if row.(map[string]any)["id"] == id {
+			served["listing"] = row.(map[string]any)
+		}
+	}
+	if served["listing"] == nil {
+		s.t.Fatalf("%s is not in the listing", id)
+	}
+	return served
+}
+
+// writeKind writes a ticket of the kind and type under weft, with the how,
+// commands and machine given as tk holds them.
+func (s *studio) writeKind(slug string, status ticket.Status, typ ticket.TicketType, kind ticket.WorkflowKind, how, commands []string, machine string) string {
+	s.t.Helper()
+	created := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	tk := &ticket.Ticket{
+		ID: slug, Status: status, Type: typ, Priority: 2, Title: slug, Body: criterionBody,
+		WorkflowKind: kind, How: how, Commands: commands, Created: created, Updated: created,
+	}
+	if machine != "" {
+		tk.Extra = map[string]string{machineField: machine}
+	}
+	writeTicketIn(s.t, s.central, "weft", tk)
+	return "weft/" + slug
+}
+
+func TestTicketSummaryCarriesGenericFields(t *testing.T) {
+	s := newStudio(t)
+	how := []string{"Quit every Claude Code session on the MacBook.", "Check that both report 8.13.0."}
+	commands := []string{
+		`launchctl kickstart -k "gui/$(id -u)/com.ticket.watch"`,
+		`pkill -f "tk serve --mcp" || true`,
+		`tk version && launchctl print "gui/$(id -u)/com.ticket.watch" | grep -E "state|program" > /dev/null; echo 'done'`,
+	}
+	full := s.writeKind("restart-watcher-0001", ticket.StatusReady, ticket.TypeFeature, ticket.WorkflowGeneric, how, commands, "MacBook")
+	bare := s.writeKind("install-tk-0002", ticket.StatusReady, ticket.TypeFeature, ticket.WorkflowGeneric, nil, nil, "")
+
+	for id, want := range map[string]map[string]any{
+		full: {"workflow_kind": "generic", "how": []any{how[0], how[1]}, "commands": []any{commands[0], commands[1], commands[2]}, "machine": "MacBook", "observer": nil},
+		bare: {"workflow_kind": "generic", "how": []any{}, "commands": []any{}, "machine": nil, "observer": nil},
+	} {
+		for where, summary := range s.summaries(id) {
+			for key, value := range want {
+				if got, ok := summary[key]; !ok || !reflect.DeepEqual(got, value) {
+					t.Errorf("%s %s.%s = %#v (present %v), want %#v", where, id, key, got, ok, value)
+				}
+			}
+		}
+	}
+}
+
+func TestCodingTicketSummaryCarriesEmptyGenericFields(t *testing.T) {
+	s := newStudio(t)
+	ids := []string{
+		// Absent reads as coding; one written coding reads the same.
+		s.writeKind("unset-kind-0001", ticket.StatusReady, ticket.TypeFeature, "", nil, nil, ""),
+		s.writeKind("coding-kind-0002", ticket.StatusDone, ticket.TypeBug, ticket.WorkflowCoding, nil, nil, ""),
+		// An epic is a coding ticket whatever tk holds on it.
+		s.writeKind("epic-0003", ticket.StatusOpen, ticket.TypeEpic, "", nil, nil, ""),
+		s.writeKind("generic-epic-0004", ticket.StatusOpen, ticket.TypeEpic, ticket.WorkflowGeneric,
+			[]string{"Do it by hand."}, []string{"echo held"}, "Studio"),
+	}
+	want := map[string]any{"workflow_kind": "coding", "how": []any{}, "commands": []any{}, "machine": nil, "observer": nil}
+	for _, id := range ids {
+		for where, summary := range s.summaries(id) {
+			for key, value := range want {
+				if got, ok := summary[key]; !ok || !reflect.DeepEqual(got, value) {
+					t.Errorf("%s %s.%s = %#v (present %v), want %#v", where, id, key, got, ok, value)
+				}
+			}
+		}
+	}
+	// Every summary carries observer, null until an observer's action fills it.
+	for _, row := range s.get("/v2/tickets?project=weft")["tickets"].([]any) {
+		if got, ok := row.(map[string]any)["observer"]; !ok || got != nil {
+			t.Errorf("%s observer = %v (present %v), want null", row.(map[string]any)["id"], got, ok)
+		}
+	}
+}
+
+func TestGenericTicketIneligibleWithGenericReason(t *testing.T) {
+	s := newStudio(t)
+	generic := map[string]any{"code": "generic", "detail": "a generic ticket is worked by a person or an event, not by a run"}
+	ready := s.writeKind("ready-generic-0001", ticket.StatusReady, ticket.TypeFeature, ticket.WorkflowGeneric, []string{"Restart it."}, nil, "")
+	done := s.writeKind("done-generic-0002", ticket.StatusDone, ticket.TypeFeature, ticket.WorkflowGeneric, nil, nil, "")
+	for id, want := range map[string][]any{
+		ready: {generic},
+		done:  {map[string]any{"code": "status", "detail": "done"}, generic},
+	} {
+		for where, summary := range s.summaries(id) {
+			e := summary["eligibility"].(map[string]any)
+			if e["state"] != "ineligible" || !reflect.DeepEqual(e["reasons"], want) {
+				t.Errorf("%s %s eligibility = %v, want ineligible %v", where, id, e, want)
+			}
+		}
+	}
+
+	coding := []string{
+		s.writeKind("ready-coding-0003", ticket.StatusReady, ticket.TypeFeature, ticket.WorkflowCoding, nil, nil, ""),
+		s.writeKind("done-coding-0004", ticket.StatusDone, ticket.TypeFeature, "", nil, nil, ""),
+		s.writeKind("generic-epic-0005", ticket.StatusOpen, ticket.TypeEpic, ticket.WorkflowGeneric, nil, nil, ""),
+	}
+	if e := s.summaries(coding[0])["listing"]["eligibility"].(map[string]any); e["state"] != "eligible" {
+		t.Errorf("%s eligibility = %v, want eligible", coding[0], e)
+	}
+	for _, id := range coding {
+		for where, summary := range s.summaries(id) {
+			for _, r := range summary["eligibility"].(map[string]any)["reasons"].([]any) {
+				if r.(map[string]any)["code"] == "generic" {
+					t.Errorf("%s %s carries the generic reason: %v", where, id, summary["eligibility"])
+				}
+			}
+		}
+	}
+}

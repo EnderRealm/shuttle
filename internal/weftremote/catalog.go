@@ -661,6 +661,16 @@ func (v *catalogView) ticketRow(p *catalogProject, t *ticket.Ticket) map[string]
 	if len(reasons) > 0 {
 		state = "ineligible"
 	}
+	// §5.9: a coding ticket, an epic included, carries empty steps and no
+	// machine whatever tk holds; a strict client refuses one that carries them.
+	kind, how, commands, machine := ticket.WorkflowCoding, []string{}, []string{}, any(nil)
+	if isGeneric(t) {
+		kind = ticket.WorkflowGeneric
+		how, commands = append(how, t.How...), append(commands, t.Commands...)
+		if m := strings.TrimSpace(t.Extra[machineField]); m != "" {
+			machine = m
+		}
+	}
 	return map[string]any{
 		"id": t.ID, "project": p.Name, "title": t.Title, "status": string(t.Status),
 		"type": string(t.Type), "priority": t.Priority, "updated": formatTime(t.Updated),
@@ -668,7 +678,14 @@ func (v *catalogView) ticketRow(p *catalogProject, t *ticket.Ticket) map[string]
 		"question": question, "eligibility": map[string]any{"state": state, "reasons": reasons},
 		"run": runRef, "entry": entryRef, "criteria_count": criteriaCount(t),
 		"last_test": lastTest(t), "attachments": attachments(t),
+		"workflow_kind": string(kind), "how": how, "commands": commands, "machine": machine, "observer": nil,
 	}
+}
+
+// isGeneric is whether the ticket is served as generic (§5.9): tk holds it
+// generic and it is not an epic, which is always a coding ticket.
+func isGeneric(t *ticket.Ticket) bool {
+	return t.Type != ticket.TypeEpic && ticket.WorkflowKindOf(t) == ticket.WorkflowGeneric
 }
 
 // attachments are the ticket's pictures as tk holds them, less any whose link
@@ -766,6 +783,9 @@ func tkIneligibility(snap *ticket.Snapshot, t *ticket.Ticket) []map[string]any {
 	}
 	if t.Type == ticket.TypeEpic {
 		add("epic", "an epic is a container; launch its tickets")
+	}
+	if isGeneric(t) {
+		add("generic", "a generic ticket is worked by a person or an event, not by a run")
 	}
 	// A ticket with no criteria has no contract for a run to be held to. Its
 	// status or kind, where either already refuses it, is the reason to show;

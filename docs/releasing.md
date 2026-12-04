@@ -113,6 +113,20 @@ weft's `docs/upgrade-runbook.md`, "Serving `attachments` and `image_reader` (§5
 and the same order holds for a `make install` of this code. Do not roll a client back past that
 build afterwards.
 
+### Precondition for the first release that serves `workflow_kind` or the `generic` reason
+
+A ticket's `workflow_kind`, `how`, `commands`, `machine` and `observer`, and the `generic`
+eligibility reason (weft-service/v2 §5.9), are the next such values. This host serves the five keys
+on every ticket summary and gives the reason on every generic ticket, so all of them are in the
+first release of this code. Older clients refuse the keys and the reason, and the builds of the
+sections above are among them.
+
+**Do not tag the first release carrying them until every client in use reads them:** the desktop
+on both Macs and the iPhone app, each on a build from weft/contract-books-steps-b3bf or later. Such
+a build works against a host with or without them, so that step can finish well ahead of the tag.
+weft's `docs/upgrade-runbook.md`, "Serving books (§5.9)", is the rollout, and the same order holds
+for a `make install` of this code. Do not roll a client back past that build afterwards.
+
 ## Releases are the deploy channel
 
 A tagged release is the deploy unit: an unreleased commit on `main` reaches a host only in a
