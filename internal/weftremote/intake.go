@@ -231,7 +231,7 @@ func (s *Service) reportTokenPresented(r *http.Request) bool {
 	if !strings.HasPrefix(value, prefix) || value == prefix || item == "" {
 		return false
 	}
-	want, err := s.keychainToken("weft.report_intake.keychain_item", item)
+	want, err := s.reportIntakeToken()
 	if err != nil {
 		s.log.Printf("snag intake host=%s: %v", s.hostID, err)
 		return false

@@ -119,6 +119,12 @@ type Service struct {
 	groomer      Groomer
 	groomWake    chan struct{}
 	groomReasons map[string]string
+	// heldReports is what a ticket row reads of each stored report it has
+	// read, by the report's id. A stored report is never rewritten, so it is
+	// read from the ledger once rather than on every catalog read, which
+	// would decode its picture each time.
+	heldReportsMu sync.Mutex
+	heldReports   map[string]*reportRecord
 }
 
 func New(cfg *config.Config, store *ledger.Store, token, home string, logger *log.Logger) (*Service, error) {
@@ -163,7 +169,7 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 		folders: newFolderHandles(), terms: map[string]*terminalSession{}, books: newBookDocuments(),
 		notebooks: newBookNotebooks(), bookPushes: newBookPushes(), bookPushRetry: 15 * time.Second,
 		binds: map[string]chan struct{}{}, reportWake: make(chan struct{}, 1), reportRetry: time.Minute,
-		groomWake: make(chan struct{}, 1), groomReasons: map[string]string{},
+		groomWake: make(chan struct{}, 1), groomReasons: map[string]string{}, heldReports: map[string]*reportRecord{},
 	}
 	// Dispatch spawns segments through the supervisor, under the contract the
 	// worker probe found; each settled segment may free the slot and

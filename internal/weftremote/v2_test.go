@@ -613,11 +613,13 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 	// output, landing, cleanup and trial_launch are gated by the worker probe
 	// (§2.6): unprobed, each is not served and says what it needs, where the
 	// fixture names the ticket that adds it. Archive import, terminals, the folder
-	// picker, ticket edits, queue dismissal, ticket tests and binding a project are
-	// the host's own and are served (§5.4, §5.5, §5.10, §6.3, §9, §14.3).
-	// image_reader is not served with no token configured, and says that (§5.6),
-	// and notebook with no notebook held (§5.7). The rest is the slice as the
-	// fixture declares it.
+	// picker, ticket edits, queue dismissal, ticket tests, report moves and
+	// binding a project are the host's own and are served (§5.4, §5.5, §5.8,
+	// §5.10, §6.3, §9, §14.3). image_reader is not served with no token
+	// configured, and says that (§5.6), report_token with no intake configured
+	// (§5.8), and notebook with no notebook held (§5.7). books is not declared
+	// until shuttle/project-books-one-79ba, which a client reads as not served
+	// (§5.9). The rest is the slice as the fixture declares it.
 	fixtureReasons := map[string]any{}
 	for _, c := range slice["capabilities"].([]any) {
 		fixtureReasons[c.(map[string]any)["id"].(string)] = c.(map[string]any)["reason"]
@@ -630,7 +632,7 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 				t.Errorf("unprobed %s = %v", c["id"], c)
 			}
 			c["reason"] = fixtureReasons[c["id"].(string)]
-		case "archive", "terminals", "folders", "ticket_edit", "queue_dismiss", "ticket_test", projectBindCapability:
+		case "archive", "terminals", "folders", "ticket_edit", "queue_dismiss", "ticket_test", reportMovesCapability, projectBindCapability:
 			if c["state"] != "served" || c["reason"] != nil {
 				t.Errorf("%s = %v", c["id"], c)
 			}
@@ -645,8 +647,14 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 				t.Errorf("notebook with none held = %v", c)
 			}
 			c["reason"] = fixtureReasons[notebookCapability]
+		case reportTokenCapability:
+			if c["state"] != "not_served" || c["reason"] != reportIntakeUnconfigured {
+				t.Errorf("unconfigured report_token = %v", c)
+			}
+			c["reason"] = fixtureReasons[reportTokenCapability]
 		}
 	}
+	slice["capabilities"] = undeclared(slice["capabilities"].([]any), "books")
 	for _, key := range []string{"service_versions", "worker_versions", "conformance", "capabilities", "limits"} {
 		if !reflect.DeepEqual(got[key], slice[key]) {
 			t.Errorf("service.%s = %v, service-developmental.json has %v", key, got[key], slice[key])
@@ -659,6 +667,14 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 	if err != nil || doc["host_id"] != persisted || !regexp.MustCompile(`^h-[a-z0-9-]{1,40}-[0-9a-f]{8}$`).MatchString(persisted) {
 		t.Fatalf("host_id = %v, ledger has %q (%v)", doc["host_id"], persisted, err)
 	}
+}
+
+// undeclared is a fixture's capabilities less those ids, which this host
+// build does not declare.
+func undeclared(capabilities []any, ids ...string) []any {
+	return slices.DeleteFunc(slices.Clone(capabilities), func(c any) bool {
+		return slices.Contains(ids, c.(map[string]any)["id"].(string))
+	})
 }
 
 func TestServiceRefusesUnauthorizedUnspokenAndNotServed(t *testing.T) {

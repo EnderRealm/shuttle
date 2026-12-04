@@ -127,6 +127,21 @@ a build works against a host with or without them, so that step can finish well 
 weft's `docs/upgrade-runbook.md`, "Serving books (§5.9)", is the rollout, and the same order holds
 for a `make install` of this code. Do not roll a client back past that build afterwards.
 
+### Precondition for the first release that serves `report` or declares `report_moves` or `report_token`
+
+A ticket's `report`, the `report_moves` and `report_token` capabilities and the `not_a_report`,
+`move_not_admitted` and `no_move_to_undo` codes (weft-service/v2 §5.8) are the next such values.
+This host serves the key on every ticket summary and declares both ids, `report_token` whether or
+not an intake is configured, so all of them are in the first release of this code. Older clients
+refuse the key, the ids and the codes.
+
+**Do not tag the first release carrying them until every client in use reads them:** the desktop
+on both Macs and the iPhone app, each on a build from weft/contract-reports-ticket-c4e1 or later.
+Such a build works against a host with or without them, so that step can finish well ahead of the
+tag. weft's `docs/upgrade-runbook.md`, "Serving `report`, `report_moves` and `report_token` (§5.8)",
+is the rollout, and the same order holds for a `make install` of this code. Do not roll a client
+back past that build afterwards.
+
 ## Releases are the deploy channel
 
 A tagged release is the deploy unit: an unreleased commit on `main` reaches a host only in a

@@ -73,6 +73,9 @@ type catalog struct {
 	books map[string]*openBook
 	// readAt is when tk was read.
 	readAt time.Time
+	// reports are the stored reports the read's tickets came from, by the
+	// report's id, where they were read; nil where none were.
+	reports map[string]*reportRecord
 }
 
 // openBook is a book as recorded (§5.9, §6.4): its page and its frontier's
@@ -500,6 +503,9 @@ func (s *Service) readCatalogView() (*catalogView, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.reports, err = s.reportRecords(c.snap.Tickets); err != nil {
+		return nil, err
+	}
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if err := s.recordCatalog(c); err != nil {
@@ -679,6 +685,7 @@ func (v *catalogView) ticketRow(p *catalogProject, t *ticket.Ticket) map[string]
 		"run": runRef, "entry": entryRef, "criteria_count": criteriaCount(t),
 		"last_test": lastTest(t), "attachments": attachments(t),
 		"workflow_kind": string(kind), "how": how, "commands": commands, "machine": machine, "observer": nil,
+		"report": v.reportRow(t),
 	}
 }
 

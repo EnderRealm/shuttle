@@ -19,22 +19,32 @@ const (
 	imageReaderReadBound = 2 * time.Second
 )
 
-// resolvedCapabilities is capabilities with image_reader as the Keychain
-// answers now, and the token when it is served. Each call reads the Keychain,
-// so only discovery and the image-reader route make it, holding no lock.
-func (s *Service) resolvedCapabilities() ([]capability, string) {
+// resolvedCapabilities is capabilities with image_reader and report_token as
+// the Keychain answers now, and the token of each that is served, by its
+// capability. Each call reads the Keychain, so only discovery and the two
+// token routes make it, holding no lock.
+func (s *Service) resolvedCapabilities() ([]capability, map[string]string) {
 	listed := s.capabilities()
+	tokens := map[string]string{}
 	for i := range listed {
-		if listed[i].ID != imageReaderCapability || listed[i].Reason != "" {
+		var read func() (string, error)
+		switch listed[i].ID {
+		case imageReaderCapability:
+			read = s.imageReaderToken
+		case reportTokenCapability:
+			read = s.reportIntakeToken
+		}
+		if read == nil || listed[i].Reason != "" {
 			continue
 		}
-		token, err := s.imageReaderToken()
+		token, err := read()
 		if err != nil {
 			listed[i].Reason = err.Error()
+			continue
 		}
-		return listed, token
+		tokens[listed[i].ID] = token
 	}
-	return listed, ""
+	return listed, tokens
 }
 
 // imageReaderToken reads Folio's image-reader token at use time, so a rotation
@@ -84,7 +94,8 @@ func visibleASCII(value string) bool {
 // handleImageReader hands a client Folio's origin and its image-reader token
 // (§5.6), the one response that carries it.
 func (s *Service) handleImageReader(w http.ResponseWriter) {
-	listed, token := s.resolvedCapabilities()
+	listed, tokens := s.resolvedCapabilities()
+	token := tokens[imageReaderCapability]
 	if token == "" {
 		s.capabilityNotServed(w, listed, imageReaderCapability)
 		return

@@ -240,6 +240,16 @@ once in the host log. `shuttle groom <report-id>` runs another by hand whatever 
 count. Each groom's launch and outcome are logged by report and run id, never the words
 or the picture.
 
+Every ticket weft reads carries the report it came from (weft-service/v2 §5.8): its id
+and state from the ticket, the person's words, the recorded fields and `sent_at` from the
+stored report. A person's move on it — promote, keep, rework, return, close, and undo of
+the last of those — is written to the ticket through tk: `report-state`,
+`report-rework-at`, `report-decided` and `report-decided-at`, the status where the move
+changes it, and `report-undo`, the one move the report holds to undo. Any other change to
+those fields spends it. With `report_intake` set, `GET /v2/report-token` hands a weft
+client the token for its sender, with `http://<weft.listen>` as the intake's origin;
+unset, `report_token` is declared not served.
+
 `release_root` (optional) is the directory weft's Studio builder writes its release
 to. When set, the service serves its regular files read-only at
 `/releases/weft/<file>` (e.g. `manifest.json`), behind the same bearer token as

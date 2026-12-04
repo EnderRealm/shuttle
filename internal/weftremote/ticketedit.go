@@ -15,9 +15,9 @@ import (
 
 var ticketEdit = regexp.MustCompile(`^/v2/tickets/([^/]+)/([^/]+)/edit$`)
 
-// editVerb is what a guard's refusal says to do with the ticket once nothing
-// holds it.
-const editVerb = "edit"
+// editVerb is what a guard's refusal says to do once nothing holds the
+// ticket.
+const editVerb = "edit the ticket"
 
 type ticketEditRequest struct {
 	ContractVersion string  `json:"contract_version"`
@@ -53,18 +53,24 @@ func (s *Service) handleTicketEdit(w http.ResponseWriter, r *http.Request, proje
 	})
 }
 
-// writeTicket is the commit of a ticket write (§5.4, §5.5): refused where the
-// ticket is not on this host, otherwise write, run under the state lock and
-// answered with the ticket as GET reads it afterwards. write reports whether
-// it wrote.
+// writeTicket is the commit of a ticket write (§5.4, §5.5, §5.8): refused
+// where the ticket is not on this host, otherwise write, run under the state
+// lock and answered with the ticket as GET reads it afterwards. write reports
+// whether it wrote. The stored report the ticket came from is read here,
+// outside the ledger transaction write runs in; no write changes which report
+// that is.
 func (s *Service) writeTicket(project, slug string, write func(tx *ledger.WeftTx, c *catalog, id string) (bool, error)) (v2Commit, error) {
 	id := project + "/" + slug
 	c, err := s.clientCatalog()
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := c.snap.Get(id); c.byName[project] == nil || !ok {
+	t, ok := c.snap.Get(id)
+	if c.byName[project] == nil || !ok {
 		return refused("ticket_not_found", "ticket %s is not on this host", id), nil
+	}
+	if c.reports, err = s.reportRecords([]*ticket.Ticket{t}); err != nil {
+		return nil, err
 	}
 	return func(tx *ledger.WeftTx) (v2Outcome, error) {
 		wrote, err := write(tx, c, id)
@@ -75,9 +81,11 @@ func (s *Service) writeTicket(project, slug string, write func(tx *ledger.WeftTx
 		// event; one that wrote is read back and recorded, raising
 		// catalog_revision before the response's as_of is taken.
 		if wrote {
+			reports := c.reports
 			if c, err = s.clientCatalog(); err != nil {
 				return v2Outcome{}, err
 			}
+			c.reports = reports
 			if err := s.recordCatalogTx(tx, c); err != nil {
 				return v2Outcome{}, err
 			}

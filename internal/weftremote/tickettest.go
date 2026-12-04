@@ -17,7 +17,7 @@ import (
 var ticketTest = regexp.MustCompile(`^/v2/tickets/([^/]+)/([^/]+)/test$`)
 
 // testVerb is editVerb for a ticket's test.
-const testVerb = "test"
+const testVerb = "test the ticket"
 
 // The contract's test actions (§5.5).
 const (
