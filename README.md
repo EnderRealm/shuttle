@@ -217,9 +217,12 @@ is filed in `backlog` in the project it names, with the picture as its `before` 
 the extra fields `report` (the report's id) and `report-state: grooming`. A report that
 cannot be filed yet — its project not on this host, Folio unreachable — is kept with
 why, named once in the host log, and tried again every minute. A report that fails a
-ticket in testing is stored and answered, and not filed as a bug.
+ticket in testing is not filed as a bug: the ticket is failed through tk, back to
+`ready` with the words as the note and the named checks, and the picture replaces its
+`before`. A Fail of a ticket that does not exist or is not in testing is filed as a new
+problem, with a note on its ticket saying why.
 
-Once a report is filed, the daemon launches the report-triggered agent
+Once a report is filed as a new problem, the daemon launches the report-triggered agent
 (`agents/groomer`) for it, one groom at a time and apart from the filing, which never
 waits on it. The run is claimed through the same gate as every other agent's (one run at a
 time, the agent's pause, the daily limits), so a paused or capped groomer waits

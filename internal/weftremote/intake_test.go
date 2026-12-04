@@ -507,3 +507,179 @@ func errorCode(r response) string {
 	code, _ := e["code"].(string)
 	return code
 }
+
+const (
+	failID     = "b2c4e6a8-1d3f-4a5b-8c7d-9e0f1a2b3c4d"
+	failTicket = "weft/narrow-card-8b3f"
+	failWords  = "A long answer still runs past the card's edge once the window is at its narrowest."
+	// failJPEG is a JPEG's signature and nothing more, which the intake and
+	// the Folio stub take as a picture.
+	failJPEG = "/9j/4AAQSkZJRgABAQAASABIAAD/2wBDAP////////////////////////////////////////////////////////////////////////////////////8="
+	// failBody carries three test: criteria among others, so a check's index
+	// among them is not its index among all criteria.
+	failBody = "\nCards wrap long answers.\n\n## Acceptance Criteria\n\n" +
+		"- Builds.\n  verify: true\n" +
+		"- A short answer fits.\n  test: open a card\n" +
+		"- A long answer wraps.\n  test: narrow the window\n" +
+		"- The card scrolls.\n  test: scroll the card\n"
+)
+
+// failReportBody is report-new.json sent as a Fail of ticketID, checks 2,
+// with its own id, words and picture.
+func failReportBody(ticketID string) string {
+	body := strings.Replace(reportNew, reportID, failID, 1)
+	body = strings.Replace(body, strings.ReplaceAll(reportWords, "\n", `\n`), failWords, 1)
+	body = strings.Replace(strings.Replace(body, reportPNG, failJPEG, 1), "image/png", "image/jpeg", 1)
+	return strings.Replace(body, `"fails": null`, `"fails": {"ticket": "`+ticketID+`", "checks": [2]}`, 1)
+}
+
+// failable files failTicket in status, its change landed and its picture of
+// the defect attached as before.
+func (h *intakeHost) failable(status ticket.Status) *ticket.Ticket {
+	h.t.Helper()
+	t := &ticket.Ticket{ID: failTicket, Title: "Cards wrap long answers", Status: status, Type: ticket.TypeBug,
+		Priority: 2, Body: failBody, Outputs: map[string]string{ticket.OutputKeyCommit: strings.Repeat("a", 40)}}
+	if err := ticket.SetAttachment(t, ticket.Attachment{ID: "old-image", Role: ticket.AttachmentBefore, Link: "https://folio.example/api/images/old-image"}); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := ticket.NewMultiStore(filepath.Join(h.central, "tickets")).Create(t); err != nil {
+		h.t.Fatal(err)
+	}
+	return t
+}
+
+// groomed is the reports the groom worker launches a groom for.
+func (h *intakeHost) groomed() []string {
+	h.t.Helper()
+	var launched []string
+	h.service.SetGroomer(func(_ context.Context, reportID string) (string, error) {
+		launched = append(launched, reportID)
+		return "", nil
+	})
+	h.service.groomFiledReports(context.Background())
+	return launched
+}
+
+func (h *intakeHost) ticket(id string) *ticket.Ticket {
+	h.t.Helper()
+	t, err := ticket.NewMultiStore(filepath.Join(h.central, "tickets")).Get(id)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return t
+}
+
+// A Fail of a ticket in testing returns it to ready with the words as the
+// fail's note and the named check, files no ticket, and launches no groom; a
+// second pass fails nothing twice.
+func TestReportFailsTicketInTesting(t *testing.T) {
+	h := newIntakeHost(t)
+	h.failable(ticket.StatusTesting)
+	expectAccepted(t, h.report(failReportBody(failTicket)), failID)
+	for range 2 {
+		if !h.service.fileStoredReports() {
+			t.Fatalf("the Fail was left to retry: %s", h.logs.String())
+		}
+	}
+	got := h.ticket(failTicket)
+	if got.Status != ticket.StatusReady {
+		t.Fatalf("status = %s, want ready", got.Status)
+	}
+	if len(got.Notes) != 1 || got.Notes[0].Text != failWords {
+		t.Fatalf("notes = %+v, want the words once", got.Notes)
+	}
+	want := []ticket.TestCheck{{Index: 2, Text: "A long answer wraps."}}
+	if len(got.Tests) != 1 || got.Tests[0].Result != ticket.TestFailed || !reflect.DeepEqual(got.Tests[0].Checks, want) || got.Tests[0].Note != failWords {
+		t.Fatalf("tests = %+v, want one failed row naming check 2 with the words", got.Tests)
+	}
+	if tickets := h.tickets("weft"); len(tickets) != 1 {
+		t.Fatalf("tickets in weft = %d, want only the failed one", len(tickets))
+	}
+	if r := h.stored(failID); r.Ticket != failTicket || r.Reason != "" {
+		t.Fatalf("stored = %+v, want the failed ticket recorded", r)
+	}
+	if launched := h.groomed(); len(launched) != 0 {
+		t.Fatalf("grooms launched for %v, want none for a Fail", launched)
+	}
+}
+
+// The Fail's picture, hosted on Folio, replaces the ticket's before.
+func TestFailingReportReplacesBefore(t *testing.T) {
+	h := newIntakeHost(t)
+	h.failable(ticket.StatusTesting)
+	expectAccepted(t, h.report(failReportBody(failTicket)), failID)
+	if !h.service.fileStoredReports() {
+		t.Fatalf("the Fail was left to retry: %s", h.logs.String())
+	}
+	picture, err := base64.StdEncoding.DecodeString(failJPEG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uploads := h.uploaded(); len(uploads) != 1 || string(uploads[0]) != string(picture) {
+		t.Fatalf("uploads = %d, want the picture's bytes once", len(uploads))
+	}
+	sum := sha256.Sum256(picture)
+	image := hex.EncodeToString(sum[:])
+	want := []ticket.Attachment{{ID: image, Role: ticket.AttachmentBefore, Link: "https://folio.example/api/images/" + image}}
+	if attachments := ticket.Attachments(h.ticket(failTicket)); !reflect.DeepEqual(attachments, want) {
+		t.Fatalf("attachments = %+v, want %+v", attachments, want)
+	}
+	if r := h.stored(failID); r.ImageID != image {
+		t.Fatalf("stored image = %q, want %q", r.ImageID, image)
+	}
+}
+
+// A Fail of a ticket that is not in testing, or does not exist, is filed as
+// a new problem whose ticket notes why, once however often it is retried, and
+// is groomed; the named ticket is left as it was.
+func TestFailingReportForTicketNotInTesting(t *testing.T) {
+	cases := []struct {
+		name, ticket, why string
+		status            ticket.Status
+	}{
+		{"ready", failTicket, "not in testing", ticket.StatusReady},
+		{"missing", "weft/no-such-ticket-0000", "does not exist", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newIntakeHost(t)
+			if tc.status != "" {
+				h.failable(tc.status)
+			}
+			expectAccepted(t, h.report(failReportBody(tc.ticket)), failID)
+			for range 2 {
+				if !h.service.fileStoredReports() {
+					t.Fatalf("the report was left to retry: %s", h.logs.String())
+				}
+			}
+			r := h.stored(failID)
+			var filed *ticket.Ticket
+			for _, tk := range h.tickets("weft") {
+				if tk.ID == r.Ticket {
+					filed = tk
+				}
+			}
+			if filed == nil || filed.ID == tc.ticket {
+				t.Fatalf("recorded ticket = %q, want a new one", r.Ticket)
+			}
+			if filed.Type != ticket.TypeBug || filed.Status != ticket.StatusBacklog || filed.Extra[reportField] != failID || !strings.Contains(filed.Body, failWords) {
+				t.Fatalf("filed %s is a %s in %s, want the report's bug in backlog", filed.ID, filed.Type, filed.Status)
+			}
+			if len(filed.Notes) != 1 || !strings.Contains(filed.Notes[0].Text, tc.ticket) || !strings.Contains(filed.Notes[0].Text, tc.why) {
+				t.Fatalf("notes = %+v, want one naming %s and that it is %s", filed.Notes, tc.ticket, tc.why)
+			}
+			if tc.status != "" {
+				named := h.ticket(tc.ticket)
+				if named.Status != tc.status || len(named.Notes) != 0 || len(named.Tests) != 0 {
+					t.Fatalf("%s = %s with %d notes and %d tests, want it as it was", named.ID, named.Status, len(named.Notes), len(named.Tests))
+				}
+				if a := ticket.Attachments(named); len(a) != 1 || a[0].ID != "old-image" {
+					t.Fatalf("%s attachments = %+v, want its own before", named.ID, a)
+				}
+			}
+			if launched := h.groomed(); !slices.Equal(launched, []string{failID}) {
+				t.Fatalf("grooms launched for %v, want the new problem's", launched)
+			}
+		})
+	}
+}

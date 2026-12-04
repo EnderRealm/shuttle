@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -46,6 +47,8 @@ const (
 	reportUnauthorized = "the intake files a report only with the report-only token"
 	// sentAtLayout is sent_at's format and received_at's (§2.1, §3.2).
 	sentAtLayout = "2006-01-02T15:04:05.000Z"
+	// reportFailAction prefixes the report's id in the action id of its Fail.
+	reportFailAction = "snag-fail-"
 )
 
 // The extra fields a filed report's ticket is marked with: the report's id
@@ -75,7 +78,20 @@ type snagReport struct {
 	Fields struct {
 		Project string `json:"project"`
 	} `json:"fields"`
-	Fails any `json:"fails"`
+	Fails *reportFail `json:"fails"`
+}
+
+// reportFail is a Fail (§2.4): the ticket in testing the report fails, and the
+// checks that did not hold as 1-based indexes among its test: criteria.
+type reportFail struct {
+	Ticket string `json:"ticket"`
+	Checks []int  `json:"checks"`
+}
+
+// failed is whether ticketID, the ticket recorded for the report, is the one
+// it failed rather than a new problem filed for it.
+func (r snagReport) failed(ticketID string) bool {
+	return r.Fails != nil && r.Fails.Ticket == ticketID
 }
 
 // intakeAnswer is the intake's answer, and what its log line names: the
@@ -446,8 +462,9 @@ func (s *Service) fileReports(ctx context.Context) {
 }
 
 // fileStoredReports tries each unfiled report once, and is whether none is
-// left to retry. A Fail is left as stored: failing a ticket is not filing a
-// bug. Why a report is not filed is recorded on it and logged when it changes.
+// left to retry. A new problem is filed as a bug and woken for grooming; a
+// Fail fails its ticket, which is recorded as the report's and never groomed.
+// Why a report is not filed is recorded on it and logged when it changes.
 func (s *Service) fileStoredReports() bool {
 	reports, err := s.store.UnfiledSnagReports()
 	if err != nil {
@@ -462,16 +479,25 @@ func (s *Service) fileStoredReports() bool {
 			done = false
 			continue
 		}
-		if report.Fails != nil {
-			continue
+		store, reason := s.hostReport(stored, report)
+		var ticketID string
+		if reason == "" {
+			if report.Fails != nil {
+				ticketID, reason = s.failReport(store, stored, report)
+			} else {
+				ticketID, reason = s.fileReport(store, stored, report, "")
+			}
 		}
-		ticketID, reason := s.fileReport(stored, report)
 		if reason == "" {
 			reason = s.recordFiled(stored, ticketID)
 		}
 		if reason != "" {
 			s.reportNotFiled(stored, reason)
 			done = false
+			continue
+		}
+		if report.failed(ticketID) {
+			s.log.Printf("snag report host=%s: report %s failed %s", s.hostID, stored.ID, ticketID)
 			continue
 		}
 		s.log.Printf("snag report host=%s: report %s filed in project %s", s.hostID, stored.ID, report.Fields.Project)
@@ -502,52 +528,99 @@ func (s *Service) reportNotFiled(stored *ledger.SnagReport, reason string) {
 	s.log.Printf("snag report host=%s: report %s is kept and not filed, retrying every %s: %s", s.hostID, stored.ID, s.reportRetry, reason)
 }
 
-// fileReport files a new problem as one bug in backlog in the project the
-// report names, its picture hosted on Folio and attached as before, and is
-// the ticket's id or why it is not filed. The picture is recorded once
-// hosted, so a retry uploads it no more. The bug is created through tk's
-// discovery keyed on the report's id, with everything its digest covers
-// derived from the report, so a retry, or a pass after a crash that lost the
-// record, answers with the ticket already filed.
-func (s *Service) fileReport(stored *ledger.SnagReport, report snagReport) (string, string) {
+// hostReport is the tk store of the project the report names, with the
+// report's picture hosted on Folio, or why not. The picture is recorded once
+// hosted, so a retry uploads it no more.
+func (s *Service) hostReport(stored *ledger.SnagReport, report snagReport) (*ticket.MultiStore, string) {
 	project := report.Fields.Project
 	tk, err := tkconfig.Load(s.cfg.Paths.TKConfig)
 	if err != nil {
-		return "", "tk's config could not be read: " + err.Error()
+		return nil, "tk's config could not be read: " + err.Error()
 	}
 	if _, ok := tk.Projects[project]; !ok {
-		return "", "project " + project + " is not on this host"
+		return nil, "project " + project + " is not on this host"
 	}
 	if stored.ImageID == "" {
 		picture, err := base64.StdEncoding.DecodeString(report.Picture.Data)
 		if err != nil {
-			return "", "the stored picture does not decode: " + err.Error()
+			return nil, "the stored picture does not decode: " + err.Error()
 		}
 		id, link, reason := s.uploadPicture(picture)
 		if reason != "" {
-			return "", reason
+			return nil, reason
 		}
 		if err := s.store.RecordSnagReportImage(stored.ID, id, link); err != nil {
-			return "", "the hosted picture could not be recorded: " + err.Error()
+			return nil, "the hosted picture could not be recorded: " + err.Error()
 		}
 		stored.ImageID, stored.ImageURL = id, link
 	}
+	return ticket.NewMultiStore(tk.TicketsRoot()), ""
+}
+
+// fileReport files a new problem as one bug in backlog in the project the
+// report names, its hosted picture attached as before, and is the ticket's id
+// or why it is not filed. A non-empty why is noted on the bug: a note, unlike
+// the description, outlasts the groom. The bug is created through tk's
+// discovery keyed on the report's id, with everything its digest covers
+// derived from the report, so a retry, or a pass after a crash that lost the
+// record, answers with the ticket already filed and adds no second note.
+func (s *Service) fileReport(store *ticket.MultiStore, stored *ledger.SnagReport, report snagReport, why string) (string, string) {
 	title := reportTitle(report.Words)
 	now := time.Now().UTC()
 	t := &ticket.Ticket{
-		ID:    ticket.FormatNamespacedID(project, ticket.GenerateIDFrom(title, now)),
+		ID:    ticket.FormatNamespacedID(report.Fields.Project, ticket.GenerateIDFrom(title, now)),
 		Title: title, Status: ticket.StatusBacklog, Type: ticket.TypeBug, Priority: 2,
 		Created: now, Body: report.Words,
 		Extra: map[string]string{reportField: stored.ID, reportStateField: reportStateGrooming},
 	}
+	if why != "" {
+		t.Notes = []ticket.Note{{Timestamp: now, Text: why}}
+	}
 	if err := ticket.SetAttachment(t, ticket.Attachment{ID: stored.ImageID, Role: ticket.AttachmentBefore, Link: stored.ImageURL}); err != nil {
 		return "", "the hosted picture cannot be attached: " + err.Error()
 	}
-	result, err := ticket.CreateDiscovery(ticket.NewMultiStore(tk.TicketsRoot()), ticket.DiscoveryRequest{FindingKey: stored.ID, Ticket: t})
+	result, err := ticket.CreateDiscovery(store, ticket.DiscoveryRequest{FindingKey: stored.ID, Ticket: t})
 	if err != nil {
 		return "", "the bug could not be filed: " + err.Error()
 	}
 	return result.Ticket.ID, ""
+}
+
+// failReport fails the ticket the report names through tk, with the words as
+// the note and the named checks, then replaces the ticket's before with the
+// hosted picture, and is the failed ticket's id or why not. The action's id is
+// derived from the report's, and tk answers a recorded action before judging
+// the ticket, so a retry after the fail landed replaces the picture and fails
+// nothing twice. A ticket that does not exist, or that tk will not fail
+// because it is not in testing, has the report filed as a new problem that
+// says why.
+func (s *Service) failReport(store *ticket.MultiStore, stored *ledger.SnagReport, report snagReport) (string, string) {
+	id := report.Fails.Ticket
+	snap, err := store.Snapshot()
+	if err != nil {
+		return "", "tk's store could not be read: " + err.Error()
+	}
+	if _, ok := snap.Get(id); !ok {
+		if !snap.Complete {
+			return "", "tk's store is not completely read, so " + id + " cannot be shown not to exist"
+		}
+		return s.fileReport(store, stored, report, fmt.Sprintf("Sent as a Fail of %s, which does not exist, so it is filed as a new problem.", id))
+	}
+	_, err = ticket.ApplyAction(store, ticket.ActionRequest{
+		ID: id, ActionID: reportFailAction + stored.ID, Note: report.Words,
+		Transition: ticket.TransitionFail, Checks: report.Fails.Checks,
+	})
+	if errors.Is(err, ticket.ErrTransitionNotPermitted) {
+		return s.fileReport(store, stored, report, fmt.Sprintf("Sent as a Fail of %s, which tk would not fail, so it is filed as a new problem: %v.", id, err))
+	}
+	if err != nil {
+		return "", "the fail of " + id + " could not be recorded: " + err.Error()
+	}
+	before := ticket.Attachment{ID: stored.ImageID, Role: ticket.AttachmentBefore, Link: stored.ImageURL}
+	if _, err := ticket.Mutate(store, id, func(t *ticket.Ticket) error { return ticket.SetAttachment(t, before) }); err != nil {
+		return "", "the picture could not replace " + id + "'s before: " + err.Error()
+	}
+	return id, ""
 }
 
 // uploadPicture hosts the picture on Folio as a bare image, and is its id and

@@ -2,6 +2,7 @@ package weftremote
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -40,12 +41,12 @@ func (s *Service) groomReports(ctx context.Context) {
 }
 
 // groomFiledReports launches one groom for each filed report no groom has
-// written that has attempts left, and is whether none is left to retry. The
-// groom logs its own launch and outcome; a report whose last attempt failed
-// is logged here once, by id and run, and left in reportStateGrooming. A groom
-// that stops before claiming a run (the gate skipped it, the ledger could not
-// be read) is logged here by report id when its reason changes, never with
-// the words or the picture.
+// written that has attempts left, a Fail's failed ticket aside, and is whether
+// none is left to retry. The groom logs its own launch and outcome; a report
+// whose last attempt failed is logged here once, by id and run, and left in
+// reportStateGrooming. A groom that stops before claiming a run (the gate
+// skipped it, the ledger could not be read) is logged here by report id when
+// its reason changes, never with the words or the picture.
 func (s *Service) groomFiledReports(ctx context.Context) bool {
 	reports, err := s.store.UngroomedSnagReports(maxGroomAttempts)
 	if err != nil {
@@ -56,6 +57,12 @@ func (s *Service) groomFiledReports(ctx context.Context) bool {
 	for _, stored := range reports {
 		if ctx.Err() != nil {
 			return true
+		}
+		// A Fail's recorded ticket is the one it failed, which is not the
+		// report's to groom.
+		var report snagReport
+		if json.Unmarshal(stored.Body, &report) == nil && report.failed(stored.Ticket) {
+			continue
 		}
 		runID, err := s.groomer(ctx, stored.ID)
 		if err == nil {
