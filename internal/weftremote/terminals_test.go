@@ -383,7 +383,7 @@ func TestTerminalsOpenFromProjectWorktreeAndFolder(t *testing.T) {
 	}
 
 	// The claude session typed claude into its shell, which outlives it.
-	c := th.attach(worktree["session_id"].(string), "")
+	c := th.attach(worktree["session_id"].(string), "?offset=0")
 	c.sees("got:claude")
 
 	receipts := filepath.Join(th.scratch, "receipts")
@@ -1346,7 +1346,7 @@ while :; do sleep 1 & wait $!; done
 `)
 	id := th.opened(th.open("shell", "project", "weft"))["session_id"].(string)
 	shell := th.pid(id)
-	th.attach(id, "").sees("ready")
+	th.attach(id, "?offset=0").sees("ready")
 	repositoryID := th.repositoryID("weft")
 	seq := asOf(t, th.store)
 	type sighting struct {

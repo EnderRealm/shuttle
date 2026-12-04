@@ -121,6 +121,23 @@ func TestDeadSegmentChildrenContained(t *testing.T) {
 			if tree, err = readTree(treeFile); err != nil {
 				t.Errorf("when the sweep began: %v", err)
 			}
+			// The tree prints its pids before it execs sleep, so wait for
+			// both to be sleep and the sweep to run over settled processes.
+			for deadline := time.Now().Add(5 * time.Second); ; {
+				settled := true
+				for pid := range tree {
+					kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+					settled = settled && err == nil && unix.ByteSliceToString(kp.Proc.P_comm[:]) == "sleep"
+				}
+				if settled {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Errorf("tree %v did not exec sleep before the sweep", slices.Collect(maps.Keys(tree)))
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 			if kp, err := unix.SysctlKinfoProc("kern.proc.pid", sid); err != nil || kp.Proc.P_pid != int32(sid) ||
 				kp.Proc.P_stat != zombieProcess {
 				t.Errorf("worker %d is not an unreaped zombie when its session is swept: %+v %v", sid, kp, err)

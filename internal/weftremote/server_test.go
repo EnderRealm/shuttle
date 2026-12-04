@@ -253,7 +253,7 @@ func TestV1EventStreamCarriesNoV2Payload(t *testing.T) {
 	f := newServiceFixture(t)
 	f.parkedV1Run(t)
 	server := httptest.NewServer(f.service)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	req, _ := http.NewRequest(http.MethodGet, server.URL+"/v1/events", nil)
 	req.Header.Set("Authorization", "Bearer secret-token")
 	req.Header.Set("Last-Event-ID", "0")
@@ -297,7 +297,7 @@ func TestEventStreamResetsWhenCursorPredatesRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(f.service)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	req, _ := http.NewRequest(http.MethodGet, server.URL+"/v1/events", nil)
 	req.Header.Set("Authorization", "Bearer secret-token")
 	req.Header.Set("Last-Event-ID", "0")

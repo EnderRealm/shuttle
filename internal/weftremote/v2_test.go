@@ -1781,7 +1781,7 @@ func TestTwoClientsConvergeThroughCatalogEventsAndGets(t *testing.T) {
 	s := newStudio(t)
 	s.seedFixtureCatalog()
 	server := httptest.NewServer(s.service)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	s.sync()
 
 	a, b := &client{studio: s}, &client{studio: s}
@@ -1881,7 +1881,7 @@ func TestStateStreamResetsAtTheV1FloorAndPastNewest(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(service)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	opening := func(lastID string, wantSeq, wantOldest int64, wantReset bool) {
 		t.Helper()
 		str := openStream(t, server, lastID)
@@ -1927,7 +1927,7 @@ func TestStateStreamCarriesV2RunEvents(t *testing.T) {
 	s := newStudio(t)
 	s.seedFixtureCatalog()
 	server := httptest.NewServer(s.service)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	c := &client{studio: s}
 	str := openStream(t, server, "0")
 	c.opening(t, str, false)
@@ -1974,7 +1974,7 @@ func TestHostWatchesTKForExternalEdits(t *testing.T) {
 	s := newStudio(t)
 	s.ticket("weft", "watched-0001", "Watched", ticket.StatusReady)
 	server := httptest.NewServer(s.service)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	s.get("/v2/projects")
 	c := &client{studio: s}
 	str := openStream(t, server, "")
@@ -1999,7 +1999,7 @@ func TestHostPrunesRetentionOnASchedule(t *testing.T) {
 	s := newStudio(t)
 	s.ticket("weft", "aged-0001", "Aged", ticket.StatusReady)
 	server := httptest.NewServer(s.service)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	now := time.Now()
 
 	// Events from beyond the event window, with a cursor among them, then

@@ -10,11 +10,12 @@ git push origin v1.2.0
 
 The `Release` workflow (`.github/workflows/release.yml`) fires on any `v*` tag and runs
 `go test ./...` first: a failing test fails the job and publishes nothing. The suite needs
-weft's `docs/service-v2` fixtures, so the job checks weft out beside shuttle, at its
-default-branch HEAD as of the tag build; a local run reads the HEAD of the local weft checkout
-instead, whatever that has checked out. There is no pin. weft is private, so
-that checkout takes the `WEFT_READ_TOKEN` secret, a read-only credential on
-`EnderRealm/weft`. Then it runs `goreleaser release --clean`, which:
+weft's `docs/service-v2` fixtures and warp's `tests/fixtures/book-v1`, so the job checks weft
+and warp out beside shuttle, each at its default-branch HEAD as of the tag build; a local run
+reads the HEAD of the local weft and warp checkouts instead, whatever those have checked out.
+There is no pin. weft and warp are private, so those checkouts take the `WEFT_READ_TOKEN`
+secret, a read-only credential on `EnderRealm/weft` and `EnderRealm/warp`. Then it runs
+`goreleaser release --clean`, which:
 
 1. Builds `shuttle` for darwin/arm64 with `CGO_ENABLED=1`. The tag drives `shuttle
    version`, and `host_build` on `/v2/service`, through `-X
@@ -24,6 +25,10 @@ that checkout takes the `WEFT_READ_TOKEN` secret, a read-only credential on
 3. Builds `shuttle_<version>_darwin_arm64.tar.gz`, and a `checksums.txt` covering it and
    `release/manifest.json`.
 4. Publishes a GitHub Release with those assets and a GitHub-native changelog.
+
+The workflow can also be dispatched by hand (`gh workflow run release.yml --ref main`). A
+dispatched run on a branch checks out and runs the tests, and skips GoReleaser, which runs only
+on a `v*` tag: it is how to check the suite on the release runner without publishing.
 
 Config lives in [`.goreleaser.yml`](../.goreleaser.yml). Validate a change locally before
 pushing a tag:

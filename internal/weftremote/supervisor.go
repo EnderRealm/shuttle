@@ -743,11 +743,15 @@ func ensureProcessGroupGone(pgid int) error {
 	if !live {
 		return nil
 	}
+	// The worker is not yet waited for, so its group can be exiting: Darwin
+	// answers kill(-pgid) with EPERM, not ESRCH, while every member left is
+	// exiting. EPERM falls through to the bounded wait, so a group that stays
+	// live still ends in the outlived error below.
 	err = syscall.Kill(-pgid, syscall.SIGTERM)
 	if errors.Is(err, syscall.ESRCH) {
 		return nil
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, syscall.EPERM) {
 		return fmt.Errorf("terminate worker process group %d: %w", pgid, err)
 	}
 	if waitProcessGroupGone(pgid, segmentKillGrace) {
@@ -757,7 +761,7 @@ func ensureProcessGroupGone(pgid int) error {
 	if errors.Is(err, syscall.ESRCH) {
 		return nil
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, syscall.EPERM) {
 		return fmt.Errorf("kill worker process group %d: %w", pgid, err)
 	}
 	if !waitProcessGroupGone(pgid, segmentKillGrace) {

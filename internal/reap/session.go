@@ -279,6 +279,15 @@ func killMember(m sessionMember, deadline time.Time, c *Containment) (bool, erro
 		if errors.Is(err, errProcessGone) {
 			return false, nil
 		}
+		// The kernel answers EIO for a process caught mid-exec; that is a
+		// member not yet stopped, polled again until the deadline.
+		if errors.Is(err, syscall.EIO) {
+			if time.Now().After(deadline) {
+				return false, nil
+			}
+			time.Sleep(killPoll)
+			continue
+		}
 		if err != nil {
 			return false, err
 		}

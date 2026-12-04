@@ -120,11 +120,11 @@ func TestContainSessionKillsADeadLeadersOrphans(t *testing.T) {
 	for {
 		_, _, err := processState(pid)
 		members, _ = sessionMembers(pid)
-		if errors.Is(err, errProcessGone) && len(members) == 1 {
+		if errors.Is(err, errProcessGone) && len(members) == 1 && members[0].Comm == "sleep" {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("leader %d: %v, session members %+v; want the leader exited and one orphan", pid, err, members)
+			t.Fatalf("leader %d: %v, session members %+v; want the leader exited and one orphan running sleep", pid, err, members)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

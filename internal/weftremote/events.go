@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -175,11 +176,45 @@ func decodeEvent(line []byte, dst any, event string) error {
 	var wrongType *json.UnmarshalTypeError
 	switch {
 	case errors.As(err, &wrongType):
-		return fmt.Errorf("%s field %s has the wrong type", event, wrongType.Field)
+		return fmt.Errorf("%s field %s has the wrong type", event, eventField(dst, wrongType.Field))
 	case strings.HasPrefix(err.Error(), "json: unknown field "):
 		return fmt.Errorf("%s carries an undeclared key", event)
 	}
 	return fmt.Errorf("%s is not a well-formed event", event)
+}
+
+// eventField is a wrong-type error's field as its path in the event's JSON.
+// Go 1.26 names embedded structs in UnmarshalTypeError.Field and later
+// toolchains do not, so those segments are dropped: a worker is told the same
+// field whichever toolchain built the host.
+func eventField(dst any, field string) string {
+	var path []string
+	t := reflect.TypeOf(dst)
+	for _, name := range strings.Split(field, ".") {
+		for t != nil && (t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array) {
+			t = t.Elem()
+		}
+		if t == nil || t.Kind() != reflect.Struct {
+			path = append(path, name)
+			t = nil
+			continue
+		}
+		if f, ok := t.FieldByName(name); ok && f.Anonymous && f.Tag.Get("json") == "" {
+			t = f.Type
+			continue
+		}
+		path = append(path, name)
+		var next reflect.Type
+		for _, f := range reflect.VisibleFields(t) {
+			key, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if key == name || key == "" && f.Name == name {
+				next = f.Type
+				break
+			}
+		}
+		t = next
+	}
+	return strings.Join(path, ".")
 }
 
 func (r *segmentStream) helloV1(line []byte) error {
