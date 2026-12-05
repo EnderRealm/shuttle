@@ -172,11 +172,12 @@ type ReportIntake struct {
 // CLAUDE_CODE_OAUTH_TOKEN, when weft.oauth_keychain_item is unset.
 const DefaultWeftOAuthKeychainItem = "weft-claude-oauth-token"
 
-// Observer is one operator-owned domain integration. Commands are argv arrays
-// so they are executed directly, never through a shell, and WorkingDir is
+// Observer is one operator-owned domain integration. The collector is an argv
+// array so it is executed directly, never through a shell, and WorkingDir is
 // explicit so daemon and manual runs behave the same. HeldNotebook names the
-// notebook Shuttle holds for the definition's identity in place of a Notebook
-// command; a registration carries one or the other.
+// notebook Shuttle holds for the definition's identity, the only notebook a
+// registration can name. Notebook is read only so that a registration still
+// naming a notebook command is refused rather than silently ignored.
 type Observer struct {
 	Definition         string           `json:"definition"`
 	Collector          Command          `json:"collector"`

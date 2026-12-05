@@ -169,6 +169,9 @@ type ticketObserver struct {
 	question   *observercontract.Question
 	ticketID   string
 	ticketFile string
+	// seeded is how many requests registering the question applied, which
+	// requests leaves out.
+	seeded int
 }
 
 func newTicketObserver(t *testing.T, experimentFile string, evidence []*observercontract.Bundle) *ticketObserver {
@@ -194,6 +197,7 @@ func newTicketObserver(t *testing.T, experimentFile string, evidence []*observer
 	})
 	return &ticketObserver{
 		f: f, tk: tk, o: o, question: question, ticketID: question.Ticket, ticketFile: tk.file(tkProject, bare),
+		seeded: heldRequests(t, o.held),
 	}
 }
 
@@ -208,33 +212,43 @@ func (to *ticketObserver) run(t *testing.T, manifest map[string]any) (*ledger.Ru
 	return run, result, err
 }
 
-func (to *ticketObserver) notebook(t *testing.T) observerNotebookState {
+// requests is how many request ids the notebook has applied since the
+// standing question was registered.
+func (to *ticketObserver) requests(t *testing.T) int {
 	t.Helper()
-	var state observerNotebookState
-	readJSONFixture(t, to.o.state, &state)
-	return state
+	return heldRequests(t, to.o.held) - to.seeded
 }
 
 func (to *ticketObserver) entry(t *testing.T, id string) *observercontract.Entry {
 	t.Helper()
-	var entry observercontract.Entry
-	if err := json.Unmarshal(to.notebook(t).Entries[id], &entry); err != nil {
+	return heldEntry(t, to.o.held, id)
+}
+
+// receiptOf is the notebook's receipt for actionID, and whether it holds one:
+// a receipt exists only for an action that was claimed.
+func (to *ticketObserver) receiptOf(t *testing.T, actionID string) (*observercontract.Receipt, bool) {
+	t.Helper()
+	notebook, err := to.o.held.Read(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
-	return &entry
+	for _, entry := range notebook.List() {
+		for _, claimed := range notebook.Actions(entry.ID) {
+			if claimed.Action.ID == actionID {
+				return claimed.Receipt, true
+			}
+		}
+	}
+	return nil, false
 }
 
 func (to *ticketObserver) receipt(t *testing.T, actionID string) *observercontract.Receipt {
 	t.Helper()
-	data, ok := to.notebook(t).Receipts[actionID]
+	receipt, ok := to.receiptOf(t, actionID)
 	if !ok {
 		t.Fatalf("notebook holds no receipt for %s", actionID)
 	}
-	var receipt observercontract.Receipt
-	if err := json.Unmarshal(data, &receipt); err != nil {
-		t.Fatal(err)
-	}
-	return &receipt
+	return receipt
 }
 
 func readApplied(t *testing.T, runDir string) observerApplied {
@@ -314,7 +328,7 @@ func TestObserverConfirmationNotesTheTicketWithoutChangingStatus(t *testing.T) {
 	if a := applied.Actions[2]; a.Stage != actionStageRefused || !strings.Contains(a.Reason, "insufficient evidence") {
 		t.Fatalf("impression record = %+v", a)
 	}
-	if _, ok := to.notebook(t).Receipts[unassessed.ID]; ok {
+	if _, ok := to.receiptOf(t, unassessed.ID); ok {
 		t.Fatal("a refused proposal was claimed in the notebook")
 	}
 	if to.tk.count(t, tkProject) != 1 {
@@ -542,18 +556,14 @@ func TestObserverReopenRefusalsAreRecordedWithoutAWrite(t *testing.T) {
 		{
 			name: "stale precondition",
 			prepare: func(t *testing.T, to *ticketObserver) {
-				state := to.notebook(t)
-				state.TouchOnClaim = to.ticketFile
-				writeJSONFixture(t, to.o.state, state)
+				to.o.faults.TouchOnClaim = to.ticketFile
 			},
 			want: "changed since it was read", stage: actionStageSettled,
 		},
 		{
 			name: "retired before the claim",
 			prepare: func(t *testing.T, to *ticketObserver) {
-				state := to.notebook(t)
-				state.RetireBeforeClaim = to.question.ID
-				writeJSONFixture(t, to.o.state, state)
+				to.o.faults.RetireBeforeClaim = to.question.ID
 			},
 			want: "retired before the action was claimed", stage: actionStageRefused,
 		},
@@ -580,7 +590,7 @@ func TestObserverReopenRefusalsAreRecordedWithoutAWrite(t *testing.T) {
 				t.Fatalf("ticket = %s with %d receipts; want no observer write", after.Status, len(after.Actions))
 			}
 			if test.stage == actionStageRefused {
-				if _, ok := to.notebook(t).Receipts[reopen.ID]; ok {
+				if _, ok := to.receiptOf(t, reopen.ID); ok {
 					t.Fatal("a refused proposal was claimed")
 				}
 				current, err := os.ReadFile(to.ticketFile)
@@ -774,7 +784,7 @@ func TestObserverReleaseRefusals(t *testing.T) {
 			a.Reason != "a release needs "+observercontract.OutcomeEffectObserved+"; the assessment found "+observercontract.OutcomeEffectAbsent {
 			t.Fatalf("release record = %+v", a)
 		}
-		if _, ok := to.notebook(t).Receipts[release.ID]; ok {
+		if _, ok := to.receiptOf(t, release.ID); ok {
 			t.Fatal("a refused release was claimed")
 		}
 		if outcome := readObserverResult(t, result.RunDir); outcome.ActionsApplied != 1 || outcome.ActionsRefused != 1 {
@@ -813,9 +823,7 @@ func TestObserverReleaseRefusals(t *testing.T) {
 			to := newTicketObserver(t, "experiment.json", []*observercontract.Bundle{answer.Evidence})
 			to.park(t, test.edit)
 			if test.touch {
-				state := to.notebook(t)
-				state.TouchOnClaim = to.ticketFile
-				writeJSONFixture(t, to.o.state, state)
+				to.o.faults.TouchOnClaim = to.ticketFile
 			}
 			before := to.tk.get(t, to.ticketID)
 			beforeFile, err := os.ReadFile(to.ticketFile)
@@ -833,7 +841,7 @@ func TestObserverReleaseRefusals(t *testing.T) {
 			}
 			unreleased(t, to, before)
 			if test.stage == actionStageRefused {
-				if _, ok := to.notebook(t).Receipts[release.ID]; ok {
+				if _, ok := to.receiptOf(t, release.ID); ok {
 					t.Fatal("a refused release was claimed")
 				}
 				current, err := os.ReadFile(to.ticketFile)
@@ -893,24 +901,22 @@ func TestObserverReleaseRefusals(t *testing.T) {
 
 	for _, test := range []struct {
 		name    string
-		prepare func(state *observerNotebookState)
+		prepare func(faults *notebookFaults)
 		// crashed rewrites the failed run's record to the stage a crash a
 		// moment later would have left, or leaves it as the run did.
 		crashed  string
 		detail   string
 		replayed bool
 	}{
-		{name: "claim response lost twice", prepare: func(s *observerNotebookState) { s.CrashClaim = 2 }, detail: "-claim-001"},
-		{name: "crash after the claim was recorded", prepare: func(s *observerNotebookState) { s.CrashClaim = 2 }, crashed: actionStageClaimed, detail: "-claim-001"},
-		{name: "settle response lost twice", prepare: func(s *observerNotebookState) { s.FailSettle = 2 }, detail: "-settle-001"},
-		{name: "crash after the release landed", prepare: func(s *observerNotebookState) { s.FailSettle = 2 }, crashed: actionStageClaimed, detail: "-settle-001", replayed: true},
+		{name: "claim response lost twice", prepare: func(f *notebookFaults) { f.CrashClaim = 2 }, detail: "-claim-001"},
+		{name: "crash after the claim was recorded", prepare: func(f *notebookFaults) { f.CrashClaim = 2 }, crashed: actionStageClaimed, detail: "-claim-001"},
+		{name: "settle response lost twice", prepare: func(f *notebookFaults) { f.FailSettle = 2 }, detail: "-settle-001"},
+		{name: "crash after the release landed", prepare: func(f *notebookFaults) { f.FailSettle = 2 }, crashed: actionStageClaimed, detail: "-settle-001", replayed: true},
 	} {
 		t.Run("reconcile/"+test.name, func(t *testing.T) {
 			to := newTicketObserver(t, "experiment.json", []*observercontract.Bundle{answer.Evidence})
 			to.park(t, nil)
-			state := to.notebook(t)
-			test.prepare(&state)
-			writeJSONFixture(t, to.o.state, state)
+			test.prepare(to.o.faults)
 			release := releaseFor(to, to.question.ID, to.ticketID)
 			run, _, err := to.run(t, silentManifest([]any{answer}, []any{release}))
 			if err == nil || !strings.Contains(err.Error(), run.ID+test.detail) {
@@ -952,9 +958,8 @@ func TestObserverReleaseRefusals(t *testing.T) {
 				a.ClaimRequest != run.ID+"-claim-001" || a.SettleRequest != run.ID+"-settle-001" {
 				t.Fatalf("record = %+v", a)
 			}
-			notebook := to.notebook(t)
-			if len(notebook.Requests) != 3 || notebook.CrashClaim != 0 || notebook.FailSettle != 0 {
-				t.Fatalf("notebook requests = %d, want record, claim and settle once each", len(notebook.Requests))
+			if requests := to.requests(t); requests != 3 || to.o.faults.CrashClaim != 0 || to.o.faults.FailSettle != 0 {
+				t.Fatalf("notebook requests = %d, want record, claim and settle once each", requests)
 			}
 			if entry := to.entry(t, to.question.ID); len(entry.InFlight) != 0 {
 				t.Fatalf("entry still carries %v in flight", entry.InFlight)
@@ -1094,7 +1099,7 @@ func TestObserverFinishRefusals(t *testing.T) {
 			a.Reason != "a finish needs "+observercontract.OutcomeEffectObserved+"; the assessment found "+observercontract.OutcomeEffectAbsent {
 			t.Fatalf("finish record = %+v", a)
 		}
-		if _, ok := to.notebook(t).Receipts[finish.ID]; ok {
+		if _, ok := to.receiptOf(t, finish.ID); ok {
 			t.Fatal("a refused finish was claimed")
 		}
 		if outcome := readObserverResult(t, result.RunDir); outcome.ActionsApplied != 1 || outcome.ActionsRefused != 1 {
@@ -1115,7 +1120,7 @@ func TestObserverFinishRefusals(t *testing.T) {
 		if a := readApplied(t, result.RunDir).Actions[0]; a.Stage != actionStageRefused || !strings.Contains(a.Reason, "insufficient evidence") {
 			t.Fatalf("record = %+v", a)
 		}
-		if _, ok := to.notebook(t).Receipts[finish.ID]; ok {
+		if _, ok := to.receiptOf(t, finish.ID); ok {
 			t.Fatal("a refused finish was claimed")
 		}
 	})
@@ -1157,7 +1162,7 @@ func TestObserverFinishRefusals(t *testing.T) {
 				t.Fatalf("record = %+v, want it refused with a reason naming %q", a, test.want)
 			}
 			unfinished(t, to, before)
-			if _, ok := to.notebook(t).Receipts[finish.ID]; ok {
+			if _, ok := to.receiptOf(t, finish.ID); ok {
 				t.Fatal("a refused finish was claimed")
 			}
 			current, err := os.ReadFile(to.ticketFile)
@@ -1178,24 +1183,22 @@ func TestObserverFinishReconciles(t *testing.T) {
 	answer := observedAnswer(t)
 	for _, test := range []struct {
 		name    string
-		prepare func(state *observerNotebookState)
+		prepare func(faults *notebookFaults)
 		// crashed rewrites the failed run's record to the stage a crash a
 		// moment later would have left, or leaves it as the run did.
 		crashed  string
 		detail   string
 		replayed bool
 	}{
-		{name: "claim response lost twice", prepare: func(s *observerNotebookState) { s.CrashClaim = 2 }, detail: "-claim-001"},
-		{name: "crash after the claim was recorded", prepare: func(s *observerNotebookState) { s.CrashClaim = 2 }, crashed: actionStageClaimed, detail: "-claim-001"},
-		{name: "settle response lost twice", prepare: func(s *observerNotebookState) { s.FailSettle = 2 }, detail: "-settle-001"},
-		{name: "crash after the finish landed", prepare: func(s *observerNotebookState) { s.FailSettle = 2 }, crashed: actionStageClaimed, detail: "-settle-001", replayed: true},
+		{name: "claim response lost twice", prepare: func(f *notebookFaults) { f.CrashClaim = 2 }, detail: "-claim-001"},
+		{name: "crash after the claim was recorded", prepare: func(f *notebookFaults) { f.CrashClaim = 2 }, crashed: actionStageClaimed, detail: "-claim-001"},
+		{name: "settle response lost twice", prepare: func(f *notebookFaults) { f.FailSettle = 2 }, detail: "-settle-001"},
+		{name: "crash after the finish landed", prepare: func(f *notebookFaults) { f.FailSettle = 2 }, crashed: actionStageClaimed, detail: "-settle-001", replayed: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			to := newTicketObserver(t, "experiment.json", []*observercontract.Bundle{answer.Evidence})
 			to.park(t, genericStep)
-			state := to.notebook(t)
-			test.prepare(&state)
-			writeJSONFixture(t, to.o.state, state)
+			test.prepare(to.o.faults)
 			finish := finishFor(to, answer, "finish", "The event the step waited on happened.")
 			run, _, err := to.run(t, silentManifest([]any{answer}, []any{finish}))
 			if err == nil || !strings.Contains(err.Error(), run.ID+test.detail) {
@@ -1237,9 +1240,8 @@ func TestObserverFinishReconciles(t *testing.T) {
 				a.ClaimRequest != run.ID+"-claim-001" || a.SettleRequest != run.ID+"-settle-001" {
 				t.Fatalf("record = %+v", a)
 			}
-			notebook := to.notebook(t)
-			if len(notebook.Requests) != 3 || notebook.CrashClaim != 0 || notebook.FailSettle != 0 {
-				t.Fatalf("notebook requests = %d, want record, claim and settle once each", len(notebook.Requests))
+			if requests := to.requests(t); requests != 3 || to.o.faults.CrashClaim != 0 || to.o.faults.FailSettle != 0 {
+				t.Fatalf("notebook requests = %d, want record, claim and settle once each", requests)
 			}
 			if entry := to.entry(t, to.question.ID); len(entry.InFlight) != 0 {
 				t.Fatalf("entry still carries %v in flight", entry.InFlight)
@@ -1265,7 +1267,8 @@ func TestObserverRetirementDuringTheRunLeavesTheTicketAlone(t *testing.T) {
 	absent := harnessAssessment(t, "assessment.json")
 	to := newTicketObserver(t, "experiment.json", []*observercontract.Bundle{absent.Evidence})
 	registration := to.f.pipeline.Config.Observers["fixture"]
-	registration.Collector = helperCommand(to.f.root, "collector-retire", to.o.evidence, to.o.state, to.question.ID)
+	registration.Collector = helperCommand(to.f.root, "collector-retire", to.o.evidence,
+		to.o.held.Dir, to.o.identity.Domain, to.o.identity.Observer, to.question.ID)
 	to.f.pipeline.Config.Observers["fixture"] = registration
 	reopen := proposal(to.question.Identity, "reopen", observercontract.ActionTicketReopen, to.question.ID, to.ticketID,
 		"The count did not move.", absent.Evidence.Sources)
@@ -1294,18 +1297,16 @@ func TestObserverRetirementDuringTheRunLeavesTheTicketAlone(t *testing.T) {
 func TestObserverRetirementAfterTheClaimReportsItInFlightAndLetsItSettle(t *testing.T) {
 	absent := harnessAssessment(t, "assessment.json")
 	to := newTicketObserver(t, "experiment.json", []*observercontract.Bundle{absent.Evidence})
-	state := to.notebook(t)
-	state.RetireAfterClaim = to.question.ID
-	writeJSONFixture(t, to.o.state, state)
+	to.o.faults.RetireAfterClaim = to.question.ID
 	reopen := proposal(to.question.Identity, "reopen", observercontract.ActionTicketReopen, to.question.ID, to.ticketID,
 		"The count did not move.", absent.Evidence.Sources)
 	_, result, err := to.run(t, silentManifest([]any{absent}, []any{reopen}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var retirement observercontract.Retirement
-	if err := json.Unmarshal(to.notebook(t).Retirements[to.question.ID], &retirement); err != nil {
-		t.Fatal(err)
+	retirement := to.entry(t, to.question.ID).Retirement
+	if retirement == nil {
+		t.Fatalf("entry %s carries no retirement", to.question.ID)
 	}
 	if len(retirement.InFlight) != 1 || retirement.InFlight[0] != reopen.ID {
 		t.Fatalf("retirement in flight = %v, want %q reported rather than recalled", retirement.InFlight, reopen.ID)
@@ -1334,6 +1335,7 @@ func TestObserverDiscoveryCreatesABacklogTicketOnce(t *testing.T) {
 	open := proposal(identity, "open", observercontract.ActionTicketOpen, finding.EntryID(), "",
 		"Two of three subjects named something the report's headline did not.", finding.Evidence.Sources[:2])
 	open.Title = "Subject line drift in the daily email"
+	seeded := gitOutput(t, to.o.held.Dir, "rev-parse", "HEAD")
 
 	_, result, err := to.run(t, silentManifest([]any{finding}, []any{open}))
 	if err != nil {
@@ -1371,9 +1373,11 @@ func TestObserverDiscoveryCreatesABacklogTicketOnce(t *testing.T) {
 		t.Fatalf("notebook receipt = %+v", settled)
 	}
 
-	// The same finding proposed again from a later run under its own action
-	// id: the finding key answers with the ticket already created and
-	// nothing new is filed.
+	// The notebook is restored from an origin the first run's push never
+	// reached, so the same finding is proposed again from a later run under
+	// its own action id: the finding key answers with the ticket already
+	// created and nothing new is filed.
+	gitOutput(t, to.o.held.Dir, "reset", "--quiet", "--hard", seeded)
 	openAgain := *open
 	openAgain.ID = identity.Qualify("open-again")
 	_, again, err := to.run(t, silentManifest([]any{finding}, []any{&openAgain}))
@@ -1492,21 +1496,19 @@ func TestObserverActionsReconcileAfterLostResponses(t *testing.T) {
 	answer := observedAnswer(t)
 	for _, test := range []struct {
 		name    string
-		prepare func(state *observerNotebookState)
+		prepare func(faults *notebookFaults)
 		// crashed rewrites the failed run's record to the stage a crash a
 		// moment later would have left, or leaves it as the run did.
 		crashed string
 		detail  string
 	}{
-		{name: "claim response lost twice", prepare: func(s *observerNotebookState) { s.CrashClaim = 2 }, detail: "-claim-001"},
-		{name: "crash after the claim was recorded", prepare: func(s *observerNotebookState) { s.CrashClaim = 2 }, crashed: actionStageClaimed, detail: "-claim-001"},
-		{name: "settle response lost twice", prepare: func(s *observerNotebookState) { s.FailSettle = 2 }, detail: "-settle-001"},
+		{name: "claim response lost twice", prepare: func(f *notebookFaults) { f.CrashClaim = 2 }, detail: "-claim-001"},
+		{name: "crash after the claim was recorded", prepare: func(f *notebookFaults) { f.CrashClaim = 2 }, crashed: actionStageClaimed, detail: "-claim-001"},
+		{name: "settle response lost twice", prepare: func(f *notebookFaults) { f.FailSettle = 2 }, detail: "-settle-001"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			to := newTicketObserver(t, "experiment.json", []*observercontract.Bundle{answer.Evidence})
-			state := to.notebook(t)
-			test.prepare(&state)
-			writeJSONFixture(t, to.o.state, state)
+			test.prepare(to.o.faults)
 			note := proposal(to.question.Identity, "confirm", observercontract.ActionTicketNote, to.question.ID, to.ticketID,
 				"Three nights after the restart every report still repeated a headline.", answer.Evidence.Sources[:1])
 			run, _, err := to.run(t, silentManifest([]any{answer}, []any{note}))
@@ -1549,9 +1551,8 @@ func TestObserverActionsReconcileAfterLostResponses(t *testing.T) {
 				a.ClaimRequest != run.ID+"-claim-001" || a.SettleRequest != run.ID+"-settle-001" {
 				t.Fatalf("record = %+v", a)
 			}
-			notebook := to.notebook(t)
-			if len(notebook.Requests) != 3 || notebook.CrashClaim != 0 || notebook.FailSettle != 0 {
-				t.Fatalf("notebook requests = %d, want record, claim and settle once each", len(notebook.Requests))
+			if requests := to.requests(t); requests != 3 || to.o.faults.CrashClaim != 0 || to.o.faults.FailSettle != 0 {
+				t.Fatalf("notebook requests = %d, want record, claim and settle once each", requests)
 			}
 			if entry := to.entry(t, to.question.ID); len(entry.InFlight) != 0 {
 				t.Fatalf("entry still carries %v in flight", entry.InFlight)
@@ -1586,9 +1587,7 @@ func TestObserverReconciliationHoldsTheDecidedPrecondition(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			absent := harnessAssessment(t, "assessment.json")
 			to := newTicketObserver(t, "experiment.json", []*observercontract.Bundle{absent.Evidence})
-			state := to.notebook(t)
-			state.CrashClaim = 2
-			writeJSONFixture(t, to.o.state, state)
+			to.o.faults.CrashClaim = 2
 			reopen := proposal(to.question.Identity, "reopen", observercontract.ActionTicketReopen, to.question.ID, to.ticketID,
 				"The count did not move.", absent.Evidence.Sources)
 			run, _, err := to.run(t, silentManifest([]any{absent}, []any{reopen}))
@@ -1634,8 +1633,8 @@ func TestObserverReconciliationHoldsTheDecidedPrecondition(t *testing.T) {
 			if settled := to.receipt(t, reopen.ID); settled.Outcome != observercontract.ReceiptRefused {
 				t.Fatalf("notebook receipt = %+v", settled)
 			}
-			if notebook := to.notebook(t); len(notebook.Requests) != 3 {
-				t.Fatalf("notebook requests = %d, want record, claim and settle once each", len(notebook.Requests))
+			if requests := to.requests(t); requests != 3 {
+				t.Fatalf("notebook requests = %d, want record, claim and settle once each", requests)
 			}
 		})
 	}
@@ -1653,16 +1652,11 @@ func TestObserverHeldActionIDIsRefusedWithoutAWrite(t *testing.T) {
 	// (§3), and the next night's run proposes the same stable id for the same
 	// standing question. The notebook holds it settled; the proposal is
 	// refused ahead of any write and the run goes on.
-	reopened := to.entry(t, to.question.ID)
-	reopened.State = observercontract.StateObserving
-	state := to.notebook(t)
-	data, err := json.Marshal(reopened)
-	if err != nil {
+	if _, err := to.o.held.Reopen(context.Background(), heldRequest(t, to.o.held, to.question.Identity, "reopen"),
+		to.question.ID, observercontract.ReopenReactivated); err != nil {
 		t.Fatal(err)
 	}
-	state.Entries[to.question.ID] = data
-	state.Revision++
-	writeJSONFixture(t, to.o.state, state)
+	requests := to.requests(t)
 	_, result, err := to.run(t, silentManifest([]any{answer}, []any{confirm}))
 	if err != nil {
 		t.Fatal(err)
@@ -1682,8 +1676,8 @@ func TestObserverHeldActionIDIsRefusedWithoutAWrite(t *testing.T) {
 	if settled := to.receipt(t, confirm.ID); settled.Status != observercontract.ReceiptSettled || settled.Outcome != observercontract.ReceiptApplied {
 		t.Fatalf("notebook receipt = %+v, want the first run's settlement untouched", settled)
 	}
-	if notebook := to.notebook(t); len(notebook.Requests) != 4 {
-		t.Fatalf("notebook requests = %d, want the first run's three and the second run's record only", len(notebook.Requests))
+	if got := to.requests(t); got != requests+1 {
+		t.Fatalf("notebook requests = %d, want the %d before the second run and its record only", got, requests)
 	}
 }
 
@@ -1699,9 +1693,7 @@ func TestObserverClaimFailureDrivesTheRemainingActions(t *testing.T) {
 	seedQuestion(t, to.o, &other, nil)
 	otherAnswer := *answer
 	otherAnswer.QuestionID = other.ID
-	state := to.notebook(t)
-	state.CrashClaim = 2
-	writeJSONFixture(t, to.o.state, state)
+	to.o.faults.CrashClaim = 2
 	identity := to.question.Identity
 	first := proposal(identity, "confirm", observercontract.ActionTicketNote, to.question.ID, to.ticketID,
 		"Three nights after the restart every report still repeated a headline.", answer.Evidence.Sources[:1])
@@ -1757,9 +1749,7 @@ func TestObserverReconciliationHoldsTheDecidedDestination(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			finding := observedFinding(t)
 			to := newTicketObserver(t, "", []*observercontract.Bundle{finding.Evidence})
-			state := to.notebook(t)
-			state.FailSettle = 2
-			writeJSONFixture(t, to.o.state, state)
+			to.o.faults.FailSettle = 2
 			open := proposal(to.question.Identity, "open", observercontract.ActionTicketOpen, finding.EntryID(), "",
 				"Two of three subjects named something the report's headline did not.", finding.Evidence.Sources[:1])
 			open.Title = "Subject line drift in the daily email"
@@ -1844,9 +1834,7 @@ func TestObserverDiscoveryCapHoldsAcrossAnUncertainCreate(t *testing.T) {
 	second.Finding.Question = "Are two of the nightly runs writing an empty report?"
 	second.Finding.Changes = "Whether the empty nights are a runtime fault or a quiet estate."
 	to := newTicketObserver(t, "", []*observercontract.Bundle{finding.Evidence})
-	state := to.notebook(t)
-	state.FailSettle = 2
-	writeJSONFixture(t, to.o.state, state)
+	to.o.faults.FailSettle = 2
 	identity := to.question.Identity
 	first := proposal(identity, "open-first", observercontract.ActionTicketOpen, finding.EntryID(), "",
 		"Two of three subjects named something the report's headline did not.", finding.Evidence.Sources[:1])
@@ -1901,9 +1889,7 @@ func TestObserverDiscoveryCapIsReservedAtTheDecision(t *testing.T) {
 	second.Finding.Question = "Are two of the nightly runs writing an empty report?"
 	second.Finding.Changes = "Whether the empty nights are a runtime fault or a quiet estate."
 	to := newTicketObserver(t, "", []*observercontract.Bundle{finding.Evidence})
-	state := to.notebook(t)
-	state.StaleClaim = 2
-	writeJSONFixture(t, to.o.state, state)
+	to.o.faults.StaleClaim = 2
 	identity := to.question.Identity
 	first := proposal(identity, "open-first", observercontract.ActionTicketOpen, finding.EntryID(), "",
 		"Two of three subjects named something the report's headline did not.", finding.Evidence.Sources[:1])
@@ -2002,8 +1988,8 @@ func TestObserverReconciliationDoesNotAdmitAnUnrecordedAssessment(t *testing.T) 
 	if len(applied.Observations) != 0 {
 		t.Fatalf("observations = %+v, want none", applied.Observations)
 	}
-	if notebook := to.notebook(t); len(notebook.Requests) != 0 || len(notebook.Receipts) != 0 {
-		t.Fatalf("notebook requests = %d, receipts = %d; want no record and no claim", len(notebook.Requests), len(notebook.Receipts))
+	if requests := to.requests(t); requests != 0 {
+		t.Fatalf("notebook requests = %d; want no record and no claim", requests)
 	}
 }
 
@@ -2017,9 +2003,7 @@ func TestObserverReconciliationFinishesTheRunItConverges(t *testing.T) {
 	}
 	sender := &recordingSender{}
 	to.f.pipeline.Sender = sender
-	state := to.notebook(t)
-	state.CrashClaim = 2
-	writeJSONFixture(t, to.o.state, state)
+	to.o.faults.CrashClaim = 2
 	note := proposal(to.question.Identity, "confirm", observercontract.ActionTicketNote, to.question.ID, to.ticketID,
 		"Three nights after the restart every report still repeated a headline.", answer.Evidence.Sources[:1])
 	report := "# Observer report\n\n" + strings.Repeat("Every night of the window repeated its headline. ", 6)
@@ -2099,9 +2083,7 @@ func TestObserverReconciliationHonoursTheRetainedNoDeliver(t *testing.T) {
 	}
 	sender := &recordingSender{}
 	to.f.pipeline.Sender = sender
-	state := to.notebook(t)
-	state.CrashClaim = 2
-	writeJSONFixture(t, to.o.state, state)
+	to.o.faults.CrashClaim = 2
 	note := proposal(to.question.Identity, "confirm", observercontract.ActionTicketNote, to.question.ID, to.ticketID,
 		"Three nights after the restart every report still repeated a headline.", answer.Evidence.Sources[:1])
 	report := "# Observer report\n\n" + strings.Repeat("Every night of the window repeated its headline. ", 6)
@@ -2216,7 +2198,7 @@ func TestObserverReconciliationRefusesARunThatIsNotFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requests := len(to.notebook(t).Requests)
+	requests := to.requests(t)
 
 	err = to.f.pipeline.ReconcileObserverActions(context.Background(), to.f.def, row)
 	if err == nil || !strings.Contains(err.Error(), "only a failed run") || !strings.Contains(err.Error(), run.ID) {
@@ -2225,7 +2207,7 @@ func TestObserverReconciliationRefusesARunThatIsNotFailed(t *testing.T) {
 	if after := readApplied(t, row.RunDir.String); after.NotebookRevision != 9999 {
 		t.Fatalf("notebook_revision = %d, want the retained one untouched", after.NotebookRevision)
 	}
-	if got := len(to.notebook(t).Requests); got != requests {
+	if got := to.requests(t); got != requests {
 		t.Fatalf("notebook requests = %d, want %d", got, requests)
 	}
 	afterResult, err := os.ReadFile(filepath.Join(row.RunDir.String, "observer-result.json"))
@@ -2262,12 +2244,12 @@ func TestObserverReconciliationFinishesAnAllTerminalRunWithoutTheNotebook(t *tes
 	if err := writeObserverApplied(to.f.pipeline, run.ID, row.RunDir.String, &applied); err != nil {
 		t.Fatal(err)
 	}
-	requests := len(to.notebook(t).Requests)
+	requests := to.requests(t)
 
 	if err := to.f.pipeline.ReconcileObserverActions(context.Background(), to.f.def, row); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(to.notebook(t).Requests); got != requests {
+	if got := to.requests(t); got != requests {
 		t.Fatalf("notebook requests = %d, want %d: nothing was left for the notebook", got, requests)
 	}
 	after := readApplied(t, row.RunDir.String)
@@ -2290,9 +2272,7 @@ func TestObserverReconciliationFinishesAnAllTerminalRunWithoutTheNotebook(t *tes
 func TestObserverReconciliationHealsAFinishThatFailed(t *testing.T) {
 	answer := observedAnswer(t)
 	to := newTicketObserver(t, "experiment.json", []*observercontract.Bundle{answer.Evidence})
-	state := to.notebook(t)
-	state.CrashClaim = 2
-	writeJSONFixture(t, to.o.state, state)
+	to.o.faults.CrashClaim = 2
 	note := proposal(to.question.Identity, "confirm", observercontract.ActionTicketNote, to.question.ID, to.ticketID,
 		"Three nights after the restart every report still repeated a headline.", answer.Evidence.Sources[:1])
 	run, err := to.runReported(t, []any{answer}, []any{note})
@@ -2336,7 +2316,7 @@ func TestObserverReconciliationHealsAFinishThatFailed(t *testing.T) {
 	if failed, err := to.f.store.Get(run.ID); err != nil || failed.Status != ledger.StatusFailed {
 		t.Fatalf("row = %+v, %v; want it left failed", failed, err)
 	}
-	requests := len(to.notebook(t).Requests)
+	requests := to.requests(t)
 
 	if err := os.Remove(resultPath); err != nil {
 		t.Fatal(err)
@@ -2347,7 +2327,7 @@ func TestObserverReconciliationHealsAFinishThatFailed(t *testing.T) {
 	if err := to.f.pipeline.ReconcileObserverActions(context.Background(), to.f.def, row); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(to.notebook(t).Requests); got != requests {
+	if got := to.requests(t); got != requests {
 		t.Fatalf("notebook requests = %d, want %d: the second pass only finishes", got, requests)
 	}
 	after := readApplied(t, row.RunDir.String)
@@ -2381,9 +2361,7 @@ func TestObserverReconciliationHealsAFinishWhoseResultWriteFailed(t *testing.T) 
 	}
 	sender := &recordingSender{}
 	to.f.pipeline.Sender = sender
-	state := to.notebook(t)
-	state.CrashClaim = 2
-	writeJSONFixture(t, to.o.state, state)
+	to.o.faults.CrashClaim = 2
 	note := proposal(to.question.Identity, "confirm", observercontract.ActionTicketNote, to.question.ID, to.ticketID,
 		"Three nights after the restart every report still repeated a headline.", answer.Evidence.Sources[:1])
 	report := "# Observer report\n\n" + strings.Repeat("Every night of the window repeated its headline. ", 6)

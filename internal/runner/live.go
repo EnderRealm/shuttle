@@ -63,6 +63,10 @@ type Pipeline struct {
 	Now     func() time.Time
 	FindKey func(string) (string, error)
 	applyMu sync.Mutex
+
+	// wrapNotebook, when set, wraps the notebook a run or a reconciliation
+	// records through: a test's way to fail where the held notebook does not.
+	wrapNotebook func(observerNotebook) observerNotebook
 }
 
 type RunResult struct {

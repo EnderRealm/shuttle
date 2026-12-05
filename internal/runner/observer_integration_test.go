@@ -1,13 +1,11 @@
 package runner
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,53 +23,112 @@ import (
 	"shuttle/internal/output"
 )
 
-// observerNotebookState is the stand-in adapter's store: a request log keyed
-// by observer-scoped request id, the response each request produced, the
-// current entries by id, and the claimed actions with their receipts. The
-// knobs stand in for what a real adapter meets: CrashOnce makes the next
-// record commit and then exit without a response, the uncertain outcome the
-// runner replays; CrashClaim and FailSettle drop that many claim and settle
-// responses (a claim commits before it is dropped, a settle does not);
-// StaleClaim refuses that many claims as stale without committing, the
-// notebook moving under the runner each time it re-reads the revision;
-// RetireBeforeClaim and RetireAfterClaim serialize a retirement of the named
-// entry just ahead of or just behind the next claim; TouchOnClaim appends to
-// the named file while the claim is admitted, a worker editing the ticket
-// between the runner's read and its write.
-type observerNotebookState struct {
-	Revision          int64                      `json:"revision"`
-	Records           int                        `json:"records"`
-	CrashOnce         bool                       `json:"crash_once,omitempty"`
-	CrashClaim        int                        `json:"crash_claim,omitempty"`
-	StaleClaim        int                        `json:"stale_claim,omitempty"`
-	FailSettle        int                        `json:"fail_settle,omitempty"`
-	RetireBeforeClaim string                     `json:"retire_before_claim,omitempty"`
-	RetireAfterClaim  string                     `json:"retire_after_claim,omitempty"`
-	TouchOnClaim      string                     `json:"touch_on_claim,omitempty"`
-	Requests          map[string]json.RawMessage `json:"requests"`
-	Responses         map[string]json.RawMessage `json:"responses"`
-	Entries           map[string]json.RawMessage `json:"entries"`
-	Actions           map[string]json.RawMessage `json:"actions"`
-	Receipts          map[string]json.RawMessage `json:"receipts"`
-	Retirements       map[string]json.RawMessage `json:"retirements"`
+// notebookFaults are what a held notebook meets only when the process driving
+// it dies, or another writer moves it, at a chosen moment. CrashOnce makes the
+// next record commit and then fail, the uncertain outcome the runner replays;
+// CrashClaim and FailSettle fail that many claims and settles (a claim commits
+// before it fails, a settle does not); StaleClaim refuses that many claims as
+// stale without committing, the notebook moving under the runner each time it
+// re-reads the revision; RetireBeforeClaim and RetireAfterClaim retire the
+// named entry just ahead of or just behind the next claim; TouchOnClaim
+// appends to the named file while the claim is admitted, a worker editing the
+// ticket between the runner's read and its write.
+type notebookFaults struct {
+	CrashOnce         bool
+	CrashClaim        int
+	StaleClaim        int
+	FailSettle        int
+	RetireBeforeClaim string
+	RetireAfterClaim  string
+	TouchOnClaim      string
 }
 
-func emptyNotebookState() observerNotebookState {
-	return observerNotebookState{
-		Requests: map[string]json.RawMessage{}, Responses: map[string]json.RawMessage{},
-		Entries: map[string]json.RawMessage{}, Actions: map[string]json.RawMessage{},
-		Receipts: map[string]json.RawMessage{}, Retirements: map[string]json.RawMessage{},
+var errNotebookCrashed = errors.New("notebook writer died before answering")
+
+// faultyNotebook is a held notebook failing as its faults say. Every write
+// still lands in, or is refused by, the held notebook itself.
+type faultyNotebook struct {
+	observercontract.Held
+	faults *notebookFaults
+}
+
+func (n faultyNotebook) Record(ctx context.Context, req observercontract.Request, a *observercontract.Assessment) (*observercontract.Entry, error) {
+	entry, err := n.Held.Record(ctx, req, a)
+	if err == nil && n.faults.CrashOnce {
+		n.faults.CrashOnce = false
+		return nil, errNotebookCrashed
 	}
+	return entry, err
+}
+
+func (n faultyNotebook) Claim(ctx context.Context, req observercontract.Request, act *observercontract.Action) (*observercontract.Receipt, error) {
+	if id := n.faults.RetireBeforeClaim; id != "" {
+		n.faults.RetireBeforeClaim = ""
+		if err := retireHeldEntry(ctx, n.Held, id, "retired ahead of the claim"); err != nil {
+			return nil, err
+		}
+	}
+	if n.faults.StaleClaim > 0 {
+		n.faults.StaleClaim--
+		return nil, observercontract.ErrStaleRevision
+	}
+	receipt, err := n.Held.Claim(ctx, req, act)
+	if err != nil {
+		return nil, err
+	}
+	if path := n.faults.TouchOnClaim; path != "" {
+		n.faults.TouchOnClaim = ""
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		_, _ = f.WriteString("\n**" + time.Now().UTC().Format(time.RFC3339) + "**\n\nEdited by a worker while the observer decided.\n")
+		_ = f.Close()
+	}
+	if id := n.faults.RetireAfterClaim; id != "" {
+		n.faults.RetireAfterClaim = ""
+		if err := retireHeldEntry(ctx, n.Held, id, "retired behind the claim"); err != nil {
+			return nil, err
+		}
+	}
+	if n.faults.CrashClaim > 0 {
+		n.faults.CrashClaim--
+		return nil, errNotebookCrashed
+	}
+	return receipt, nil
+}
+
+func (n faultyNotebook) Settle(ctx context.Context, req observercontract.Request, rec *observercontract.Receipt) (*observercontract.Receipt, error) {
+	if n.faults.FailSettle > 0 {
+		n.faults.FailSettle--
+		return nil, errNotebookCrashed
+	}
+	return n.Held.Settle(ctx, req, rec)
+}
+
+// retireHeldEntry retires an entry at the notebook's current revision, a
+// person's decision landing beside the run.
+func retireHeldEntry(ctx context.Context, held observercontract.Held, entryID, reason string) error {
+	revision, err := held.Revision(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = held.Retire(ctx, observercontract.Request{
+		Identity: held.Identity, Revision: revision, RequestID: "retire-by-hand",
+	}, entryID, reason)
+	return err
 }
 
 // observerFixture is one registered observer on a live fixture: its
-// definition, the stand-in collector and notebook, and the files they read.
+// definition, the stand-in collector and the evidence it returns, and the
+// notebook Shuttle holds for it with the faults a run meets there.
 type observerFixture struct {
 	name       string
 	identity   observercontract.Identity
 	evidence   string
-	state      string
 	definition string
+	held       observercontract.Held
+	faults     *notebookFaults
 }
 
 func harnessAssessment(t *testing.T, file string) *observercontract.Assessment {
@@ -94,19 +151,26 @@ func helperCommand(root, mode string, args ...string) config.Command {
 	}
 }
 
-// registerObserver writes the definition, evidence and notebook state for one
-// observer under the fixture root and registers it in config.json's map. The
-// collector returns every bundle in evidence as an observed collection.
+// registerObserver writes the definition and evidence for one observer under
+// the fixture root and registers it in config.json's map, its notebook held by
+// Shuttle. The collector returns every bundle in evidence as an observed
+// collection. A run opens the notebook with the fixture's faults once any is
+// armed, and as Shuttle holds it otherwise, so a run that arms none pushes it
+// as a run does.
 func registerObserver(t *testing.T, f *liveFixture, name string, identity observercontract.Identity, questions []string, evidence []*observercontract.Bundle) *observerFixture {
 	t.Helper()
+	dir, err := heldNotebookDir(f.root, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
 	o := &observerFixture{
 		name: name, identity: identity,
 		evidence:   filepath.Join(f.root, name+"-evidence.json"),
-		state:      filepath.Join(f.root, name+"-notebook-state.json"),
 		definition: filepath.Join(f.root, name+"-definition.json"),
+		held:       observercontract.Held{Dir: dir, Identity: identity},
+		faults:     &notebookFaults{},
 	}
 	writeJSONFixture(t, o.evidence, evidence)
-	writeJSONFixture(t, o.state, emptyNotebookState())
 	writeJSONFixture(t, o.definition, observerDefinition{
 		ContractVersion: observerRunVersion, Revision: "fixture-r1",
 		Identity: identity, Questions: questions,
@@ -117,35 +181,81 @@ func registerObserver(t *testing.T, f *liveFixture, name string, identity observ
 	}
 	f.pipeline.Config.Observers[name] = config.Observer{
 		Definition: o.definition, Collector: helperCommand(f.root, "collector", o.evidence),
-		Notebook: helperCommand(f.root, "notebook", o.state), DataPolicy: "cloud",
+		HeldNotebook: true, DataPolicy: "cloud",
 		DenyRead: []string{filepath.Join(f.root, name+"-domain-store")}, MaxModelInputBytes: 64 << 10, TimeoutSeconds: 10,
+	}
+	wrapped := f.pipeline.wrapNotebook
+	f.pipeline.wrapNotebook = func(notebook observerNotebook) observerNotebook {
+		if held, ok := notebook.(observercontract.Held); ok && held.Identity == identity {
+			if *o.faults == (notebookFaults{}) {
+				return held
+			}
+			return faultyNotebook{Held: held, faults: o.faults}
+		}
+		if wrapped != nil {
+			return wrapped(notebook)
+		}
+		return notebook
 	}
 	return o
 }
 
-// seedQuestion puts a standing question into the stand-in notebook as an
-// observing entry with no history, the way a person would have registered it.
-// An experiment, when given, is attached as a worker would have activated it.
+// seedQuestion registers a standing question in the observer's notebook, the
+// way a person would have registered it. An experiment, when given, is
+// attached as a worker would have activated it.
 func seedQuestion(t *testing.T, o *observerFixture, question *observercontract.Question, experiment *observercontract.Experiment) {
 	t.Helper()
-	var state observerNotebookState
-	readJSONFixture(t, o.state, &state)
-	entry := &observercontract.Entry{
-		ID: question.ID, Identity: question.Identity, Question: question,
-		State:        observercontract.StateObserving,
-		Observations: []*observercontract.Assessment{}, InFlight: []string{},
+	ctx := context.Background()
+	if _, err := o.held.Register(ctx, heldRequest(t, o.held, question.Identity, "seed-"+question.ID), question); err != nil {
+		t.Fatal(err)
 	}
 	if experiment != nil {
-		entry.Experiment = experiment
-		entry.ExperimentStatus = experiment.Status()
+		if _, err := o.held.Activate(ctx, heldRequest(t, o.held, question.Identity, "seed-experiment-"+question.ID), experiment); err != nil {
+			t.Fatal(err)
+		}
 	}
-	data, err := json.Marshal(entry)
+}
+
+// heldRecords is how many observations the notebook holds across its entries.
+func heldRecords(t *testing.T, held observercontract.Held) int {
+	t.Helper()
+	entries, err := held.List(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	state.Entries[question.ID] = data
-	state.Revision++
-	writeJSONFixture(t, o.state, state)
+	records := 0
+	for _, entry := range entries {
+		records += len(entry.Observations)
+	}
+	return records
+}
+
+func heldRevision(t *testing.T, held observercontract.Held) int64 {
+	t.Helper()
+	revision, err := held.Revision(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return revision
+}
+
+func heldEntry(t *testing.T, held observercontract.Held, id string) *observercontract.Entry {
+	t.Helper()
+	entry, err := held.Entry(context.Background(), id)
+	if err != nil {
+		t.Fatalf("entry %s: %v", id, err)
+	}
+	return entry
+}
+
+// heldRequests is how many request ids the notebook has applied.
+func heldRequests(t *testing.T, held observercontract.Held) int {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(held.Dir, "requests", "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(files)
 }
 
 // installObserverModel replaces the fixture's stand-in claude with one that
@@ -196,7 +306,6 @@ func TestObserverPipelineRetainsAndAppliesDomainEvidence(t *testing.T) {
 	f := newLiveFixture(t, "success")
 	assessment := harnessAssessment(t, "assessment-unprompted.json")
 	fixture := registerObserver(t, f, "fixture", assessment.Identity, []string{}, []*observercontract.Bundle{assessment.Evidence})
-	statePath := fixture.state
 	f.pipeline.Config.Observers["local-other"] = config.Observer{
 		DataPolicy: "local-only",
 		DenyRead:   []string{filepath.Join(f.root, "other-domain-store")},
@@ -272,10 +381,8 @@ func TestObserverPipelineRetainsAndAppliesDomainEvidence(t *testing.T) {
 		outcome.ActionCount != 1 || outcome.NotebookStatus != "applied" || outcome.NotebookRevision != 1 {
 		t.Fatalf("observer-result.json = %+v", outcome)
 	}
-	var notebook observerNotebookState
-	readJSONFixture(t, statePath, &notebook)
-	if notebook.Records != 1 || notebook.Revision != 1 {
-		t.Fatalf("notebook = %+v", notebook)
+	if records, revision := heldRecords(t, fixture.held), heldRevision(t, fixture.held); records != 1 || revision != 1 {
+		t.Fatalf("notebook holds %d observations at revision %d, want 1 at 1", records, revision)
 	}
 	var applied observerApplied
 	readJSONFixture(t, filepath.Join(result.RunDir, "applied.json"), &applied)
@@ -359,7 +466,7 @@ func TestObserverRunRecordsEachOutcomeDistinctly(t *testing.T) {
 			assessed: "not-run", notebooked: "not-run", detail: "domain store is locked",
 		},
 		{
-			name: "failed notebook snapshot", collector: "collector", notebook: "collector-fail", model: silent,
+			name: "failed notebook snapshot", collector: "collector", notebook: "unreadable", model: silent,
 			status: ledger.StatusFailed, class: failure.Provider, collection: "notebook-failed",
 			assessed: "not-run", notebooked: "not-run", detail: "notebook snapshot",
 		},
@@ -379,10 +486,17 @@ func TestObserverRunRecordsEachOutcomeDistinctly(t *testing.T) {
 			fixture := registerObserver(t, f, "fixture", assessment.Identity, []string{}, []*observercontract.Bundle{assessment.Evidence})
 			registration := f.pipeline.Config.Observers["fixture"]
 			registration.Collector = helperCommand(f.root, test.collector, fixture.evidence)
-			if test.notebook != "" {
-				registration.Notebook = helperCommand(f.root, test.notebook)
-			}
 			f.pipeline.Config.Observers["fixture"] = registration
+			if test.notebook == "unreadable" {
+				// A file where the notebook's directory belongs: no read of
+				// the notebook can succeed.
+				if err := os.MkdirAll(filepath.Dir(fixture.held.Dir), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(fixture.held.Dir, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			observerAgent(f, "fixture")
 			installObserverModel(t, f, test.model, "")
 
@@ -410,10 +524,10 @@ func TestObserverRunRecordsEachOutcomeDistinctly(t *testing.T) {
 				t.Fatalf("silence not recorded: result %+v, row silent %t", outcome, row.Silent)
 			}
 			// No run turned what it did not read into an observation.
-			var notebook observerNotebookState
-			readJSONFixture(t, fixture.state, &notebook)
-			if notebook.Records != 0 {
-				t.Fatalf("notebook = %+v, want no observation recorded", notebook)
+			if test.notebook == "" {
+				if records := heldRecords(t, fixture.held); records != 0 {
+					t.Fatalf("notebook holds %d observations, want none recorded", records)
+				}
 			}
 			// The definition and whatever the collector returned stay with
 			// the run whether or not the model ever ran.
@@ -472,22 +586,14 @@ func TestObserverRunCarriesStandingQuestionsAndUnpromptedFindings(t *testing.T) 
 		t.Fatalf("retained notebook snapshot = %+v", snapshot)
 	}
 
-	var notebook observerNotebookState
-	readJSONFixture(t, fixture.state, &notebook)
-	if notebook.Records != 2 || notebook.Revision != 3 {
-		t.Fatalf("notebook = %+v, want both observations appended", notebook)
+	if records, revision := heldRecords(t, fixture.held), heldRevision(t, fixture.held); records != 2 || revision != 3 {
+		t.Fatalf("notebook holds %d observations at revision %d, want both appended at 3", records, revision)
 	}
-	var answered observercontract.Entry
-	if err := json.Unmarshal(notebook.Entries[question.ID], &answered); err != nil {
-		t.Fatal(err)
-	}
+	answered := heldEntry(t, fixture.held, question.ID)
 	if answered.State != observercontract.StateAnswered || len(answered.Observations) != 1 {
 		t.Fatalf("question entry = %+v, want it answered by one observation", answered)
 	}
-	var opened observercontract.Entry
-	if err := json.Unmarshal(notebook.Entries[unprompted.EntryID()], &opened); err != nil {
-		t.Fatalf("finding entry %s: %v", unprompted.EntryID(), err)
-	}
+	opened := heldEntry(t, fixture.held, unprompted.EntryID())
 	if opened.Finding == nil || opened.Question != nil || opened.State != observercontract.StateObserving || len(opened.Observations) != 1 {
 		t.Fatalf("finding entry = %+v, want an entry opened by the finding itself", opened)
 	}
@@ -504,9 +610,7 @@ func TestObserverRunReplaysAnUncertainRecordWithoutDuplicating(t *testing.T) {
 	f := newLiveFixture(t, "success")
 	assessment := harnessAssessment(t, "assessment-unprompted.json")
 	fixture := registerObserver(t, f, "fixture", assessment.Identity, []string{}, []*observercontract.Bundle{assessment.Evidence})
-	state := emptyNotebookState()
-	state.CrashOnce = true
-	writeJSONFixture(t, fixture.state, state)
+	fixture.faults.CrashOnce = true
 	observerAgent(f, "fixture")
 	installObserverModel(t, f, map[string]any{
 		"silent": true, "assessments": []any{assessment}, "actions": []any{},
@@ -517,16 +621,10 @@ func TestObserverRunReplaysAnUncertainRecordWithoutDuplicating(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var after observerNotebookState
-	readJSONFixture(t, fixture.state, &after)
-	if after.Records != 1 || after.Revision != 1 || after.CrashOnce {
-		t.Fatalf("notebook = %+v, want the one observation the crashed adapter had already committed", after)
+	if records, revision := heldRecords(t, fixture.held), heldRevision(t, fixture.held); records != 1 || revision != 1 || fixture.faults.CrashOnce {
+		t.Fatalf("notebook holds %d observations at revision %d, want the one the crashed writer had already committed", records, revision)
 	}
-	var opened observercontract.Entry
-	if err := json.Unmarshal(after.Entries[assessment.EntryID()], &opened); err != nil {
-		t.Fatal(err)
-	}
-	if len(opened.Observations) != 1 {
+	if opened := heldEntry(t, fixture.held, assessment.EntryID()); len(opened.Observations) != 1 {
 		t.Fatalf("entry = %+v, want exactly one observation after the replay", opened)
 	}
 	var applied observerApplied
@@ -544,7 +642,12 @@ func TestObserverRunSurfacesAConcurrentWorkerEditInsteadOfOverwriting(t *testing
 	assessment := harnessAssessment(t, "assessment-unprompted.json")
 	fixture := registerObserver(t, f, "fixture", assessment.Identity, []string{}, []*observercontract.Bundle{assessment.Evidence})
 	registration := f.pipeline.Config.Observers["fixture"]
-	registration.Collector = helperCommand(f.root, "collector-bump", fixture.evidence, fixture.state)
+	question, err := filepath.Abs(filepath.Join("..", "observer", "testdata", "harness", "question.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registration.Collector = helperCommand(f.root, "collector-bump", fixture.evidence,
+		fixture.held.Dir, fixture.identity.Domain, fixture.identity.Observer, question)
 	f.pipeline.Config.Observers["fixture"] = registration
 	observerAgent(f, "fixture")
 	installObserverModel(t, f, map[string]any{
@@ -552,7 +655,7 @@ func TestObserverRunSurfacesAConcurrentWorkerEditInsteadOfOverwriting(t *testing
 	}, "")
 
 	run := f.claim(t, ledger.TriggerManual)
-	_, err := f.pipeline.Run(context.Background(), f.def, run, Options{})
+	_, err = f.pipeline.Run(context.Background(), f.def, run, Options{})
 	if !errors.Is(err, observercontract.ErrStaleRevision) {
 		t.Fatalf("err = %v, want the stale revision surfaced", err)
 	}
@@ -563,10 +666,8 @@ func TestObserverRunSurfacesAConcurrentWorkerEditInsteadOfOverwriting(t *testing
 	if row.Status != ledger.StatusFailed || row.FailureClass.String != failure.Output {
 		t.Fatalf("row = %+v", row)
 	}
-	var state observerNotebookState
-	readJSONFixture(t, fixture.state, &state)
-	if state.Records != 0 || state.Revision != 1 {
-		t.Fatalf("notebook = %+v, want the worker's revision untouched and nothing recorded over it", state)
+	if records, revision := heldRecords(t, fixture.held), heldRevision(t, fixture.held); records != 0 || revision != 1 {
+		t.Fatalf("notebook holds %d observations at revision %d, want the worker's revision untouched and nothing recorded over it", records, revision)
 	}
 	outcome := readObserverResult(t, row.RunDir.String)
 	if outcome.NotebookStatus != "conflict-or-failure" || outcome.NotebookRevision != 0 ||
@@ -636,16 +737,15 @@ func TestObserverDefinitionsKeepSeparateScopes(t *testing.T) {
 		{fixture: alphaFixture, entry: alpha.EntryID(), other: beta.EntryID()},
 		{fixture: betaFixture, entry: beta.EntryID(), other: alpha.EntryID()},
 	} {
-		var state observerNotebookState
-		readJSONFixture(t, o.fixture.state, &state)
-		if state.Records != 1 || len(state.Entries) != 1 {
-			t.Fatalf("%s notebook = %+v, want exactly its own observation", o.fixture.name, state)
+		entries, err := o.fixture.held.List(context.Background())
+		if err != nil {
+			t.Fatal(err)
 		}
-		if _, ok := state.Entries[o.entry]; !ok {
-			t.Fatalf("%s notebook lacks %s", o.fixture.name, o.entry)
+		if records := heldRecords(t, o.fixture.held); records != 1 || len(entries) != 1 {
+			t.Fatalf("%s notebook = %d observations over %v, want exactly its own observation", o.fixture.name, records, entryIDs(entries))
 		}
-		if _, ok := state.Entries[o.other]; ok {
-			t.Fatalf("%s notebook holds the other observer's entry %s", o.fixture.name, o.other)
+		if entries[0].ID != o.entry {
+			t.Fatalf("%s notebook holds %s, want %s and not the other observer's %s", o.fixture.name, entries[0].ID, o.entry, o.other)
 		}
 		reports, err := filepath.Glob(filepath.Join(f.root, reportsDir, o.fixture.name, "*.md"))
 		if err != nil || len(reports) != 1 {
@@ -667,14 +767,11 @@ func TestObserverDefinitionsKeepSeparateScopes(t *testing.T) {
 	if err != nil || row.FailureClass.String != failure.Output {
 		t.Fatalf("cross-scope row = %+v, %v", row, err)
 	}
-	var state observerNotebookState
-	readJSONFixture(t, alphaFixture.state, &state)
-	if state.Records != 1 {
-		t.Fatalf("alpha notebook = %+v after beta's refused output", state)
+	if records := heldRecords(t, alphaFixture.held); records != 1 {
+		t.Fatalf("alpha notebook holds %d observations after beta's refused output, want 1", records)
 	}
-	readJSONFixture(t, betaFixture.state, &state)
-	if state.Records != 1 {
-		t.Fatalf("beta notebook = %+v after its refused output", state)
+	if records := heldRecords(t, betaFixture.held); records != 1 {
+		t.Fatalf("beta notebook holds %d observations after its refused output, want 1", records)
 	}
 }
 
@@ -1146,13 +1243,9 @@ func TestObserverDryRunRejectsRelativeCollectorBeforeExecution(t *testing.T) {
 	}
 	cfg := &config.Config{Observers: map[string]config.Observer{
 		"dry": {
-			Definition: definitionPath,
-			Collector:  config.Command{Argv: []string{"collector"}, WorkingDir: root},
-			Notebook: config.Command{
-				Argv:       []string{os.Args[0], "-test.run=TestObserverRunnerHelper", "--", "notebook", filepath.Join(root, "state.json")},
-				WorkingDir: root,
-			},
-			DataPolicy: "cloud", DenyRead: []string{root},
+			Definition:   definitionPath,
+			Collector:    config.Command{Argv: []string{"collector"}, WorkingDir: root},
+			HeldNotebook: true, DataPolicy: "cloud", DenyRead: []string{root},
 			MaxModelInputBytes: 4096, TimeoutSeconds: 10,
 		},
 	}}
@@ -1183,8 +1276,6 @@ func TestObserverDryRunSameSlotRetainsDistinctRuns(t *testing.T) {
 	}
 	evidencePath := filepath.Join(root, "evidence.json")
 	writeJSONFixture(t, evidencePath, []*observercontract.Bundle{assessment.Evidence})
-	statePath := filepath.Join(root, "state.json")
-	writeJSONFixture(t, statePath, emptyNotebookState())
 	definitionPath := filepath.Join(root, "definition.json")
 	writeJSONFixture(t, definitionPath, observerDefinition{
 		ContractVersion: observerRunVersion, Revision: "r1",
@@ -1199,7 +1290,7 @@ func TestObserverDryRunSameSlotRetainsDistinctRuns(t *testing.T) {
 	cfg := &config.Config{Observers: map[string]config.Observer{
 		"dry": {
 			Definition: definitionPath, Collector: command("collector", evidencePath),
-			Notebook: command("notebook", statePath), DataPolicy: "cloud",
+			HeldNotebook: true, DataPolicy: "cloud",
 			DenyRead: []string{root}, MaxModelInputBytes: 4096, TimeoutSeconds: 10,
 		},
 	}}
@@ -1372,8 +1463,7 @@ func TestObserverRunnerHelper(t *testing.T) {
 	if len(args) == 0 {
 		return
 	}
-	input, err := io.ReadAll(os.Stdin)
-	if err != nil {
+	if _, err := io.ReadAll(os.Stdin); err != nil {
 		os.Exit(81)
 	}
 	mode, args := args[0], args[1:]
@@ -1397,25 +1487,32 @@ func TestObserverRunnerHelper(t *testing.T) {
 		os.Exit(1)
 	case mode == "collector-invalid":
 		fmt.Print(`{"status":"observed","evidence":[{"not":"a bundle"}],"exploration":""}` + "\n")
-	case mode == "collector-bump" && len(args) == 2:
+	case mode == "collector-bump" && len(args) == 5:
 		// A worker edits the notebook after the runner took its snapshot and
 		// before the model's assessment is recorded.
-		var state observerNotebookState
-		data, err := os.ReadFile(args[1])
-		if err != nil || json.Unmarshal(data, &state) != nil {
+		held := helperHeld(args[1], args[2], args[3])
+		data, err := os.ReadFile(args[4])
+		if err != nil {
 			os.Exit(85)
 		}
-		state.Revision++
-		writeHelperJSON(args[1], state)
+		question, err := observercontract.ValidateQuestion(data)
+		if err != nil {
+			os.Exit(85)
+		}
+		if _, err := held.Register(context.Background(), observercontract.Request{
+			Identity: held.Identity, Revision: 0, RequestID: "worker-edit",
+		}, question); err != nil {
+			os.Exit(85)
+		}
 		evidence, err := os.ReadFile(args[0])
 		if err != nil {
 			os.Exit(82)
 		}
 		fmt.Printf(`{"status":"observed","evidence":%s,"exploration":"A bounded exploratory note."}`+"\n", evidence)
-	case mode == "collector-retire" && len(args) == 3:
+	case mode == "collector-retire" && len(args) == 5:
 		// A person retires the question after the runner took its snapshot
 		// and before anything about it is recorded or claimed.
-		if err := retireNotebookEntry(args[1], args[2], "retired by hand during the run"); err != nil {
+		if err := retireHeldEntry(context.Background(), helperHeld(args[1], args[2], args[3]), args[4], "retired by hand during the run"); err != nil {
 			os.Exit(85)
 		}
 		evidence, err := os.ReadFile(args[0])
@@ -1423,8 +1520,6 @@ func TestObserverRunnerHelper(t *testing.T) {
 			os.Exit(82)
 		}
 		fmt.Printf(`{"status":"observed","evidence":%s,"exploration":"A bounded exploratory note."}`+"\n", evidence)
-	case mode == "notebook" && len(args) == 1:
-		runNotebookHelper(args[0], input)
 	case mode == "held-pipe":
 		cmd := exec.Command("/bin/sh", "-c", "sleep 10")
 		cmd.Stdout = os.Stdout
@@ -1439,301 +1534,10 @@ func TestObserverRunnerHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-// runNotebookHelper is a stand-in adapter over a JSON state file. It keeps the
-// protocol facts the runner depends on — request ids checked before the
-// revision, stale and retired refusals by exit status, append-only
-// observations, a finding opening its own entry — and nothing more.
-func runNotebookHelper(path string, input []byte) {
-	var request struct {
-		Operation string          `json:"operation"`
-		EntryID   string          `json:"entry_id"`
-		Reason    string          `json:"reason"`
-		Request   json.RawMessage `json:"request"`
-		Payload   json.RawMessage `json:"payload"`
-	}
-	if json.Unmarshal(input, &request) != nil {
-		os.Exit(84)
-	}
-	var state observerNotebookState
-	data, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(data, &state) != nil {
-		os.Exit(85)
-	}
-	var req observercontract.Request
-	if request.Operation != "revision" && request.Operation != "entry" && request.Operation != "list" {
-		if json.Unmarshal(request.Request, &req) != nil {
-			os.Exit(86)
-		}
-	}
-	// The request id is checked before the revision on every mutation: a
-	// replay after an uncertain response carries the revision the caller last
-	// saw, and an identical one returns the recorded response.
-	replay := func(payload []byte) (string, bool) {
-		key := req.Identity.Qualify(req.RequestID)
-		if previous, ok := state.Requests[key]; ok {
-			if !bytes.Equal(previous, payload) {
-				os.Exit(14)
-			}
-			return key, true
-		}
-		if req.Revision != state.Revision {
-			os.Exit(10)
-		}
-		return key, false
-	}
-	commit := func(key string, payload, response []byte) {
-		state.Requests[key] = append(json.RawMessage(nil), payload...)
-		state.Responses[key] = response
-		state.Revision++
-	}
-	switch request.Operation {
-	case "revision":
-		fmt.Printf("{\"revision\":%d}\n", state.Revision)
-	case "entry":
-		entry, ok := state.Entries[request.EntryID]
-		if !ok {
-			os.Exit(12)
-		}
-		_, _ = os.Stdout.Write(entry)
-	case "list":
-		entries := make([]json.RawMessage, 0, len(state.Entries))
-		for _, id := range slices.Sorted(maps.Keys(state.Entries)) {
-			entries = append(entries, state.Entries[id])
-		}
-		writeHelperStdout(map[string]any{"entries": entries})
-	case "record":
-		var assessment observercontract.Assessment
-		if json.Unmarshal(request.Payload, &assessment) != nil {
-			os.Exit(86)
-		}
-		key, replayed := replay(request.Payload)
-		if replayed {
-			_, _ = os.Stdout.Write(state.Responses[key])
-			return
-		}
-		entry := &observercontract.Entry{}
-		if existing, ok := state.Entries[assessment.EntryID()]; ok {
-			if json.Unmarshal(existing, entry) != nil {
-				os.Exit(85)
-			}
-			if entry.State == observercontract.StateRetired {
-				os.Exit(11)
-			}
-		} else if assessment.Finding != nil {
-			entry = &observercontract.Entry{
-				ID: assessment.EntryID(), Identity: assessment.Identity,
-				Finding: assessment.Finding, State: observercontract.StateObserving,
-				InFlight: []string{},
-			}
-		} else {
-			os.Exit(12)
-		}
-		entry.Observations = append(entry.Observations, &assessment)
-		entry.State, err = observercontract.TransitionFrom(entry.State, assessment.Outcome)
-		if err != nil {
-			os.Exit(87)
-		}
-		entryData, _ := json.Marshal(entry)
-		state.Entries[entry.ID] = entryData
-		commit(key, request.Payload, entryData)
-		state.Records++
-		if state.CrashOnce {
-			// Committed, then died before answering: the runner sees a
-			// failure it cannot distinguish from one that wrote nothing.
-			state.CrashOnce = false
-			writeHelperJSON(path, state)
-			os.Exit(1)
-		}
-		writeHelperJSON(path, state)
-		_, _ = os.Stdout.Write(entryData)
-	case "claim":
-		var action observercontract.Action
-		if json.Unmarshal(request.Payload, &action) != nil {
-			os.Exit(86)
-		}
-		if state.RetireBeforeClaim != "" {
-			// Serialized just ahead of this claim: the retirement lands first
-			// and the claim below sees a retired entry.
-			retireHelperEntry(&state, state.RetireBeforeClaim, "retired ahead of the claim")
-			state.RetireBeforeClaim = ""
-			writeHelperJSON(path, state)
-		}
-		if state.StaleClaim > 0 {
-			state.StaleClaim--
-			writeHelperJSON(path, state)
-			os.Exit(10)
-		}
-		key, replayed := replay(request.Payload)
-		if replayed {
-			if state.CrashClaim > 0 {
-				state.CrashClaim--
-				writeHelperJSON(path, state)
-				os.Exit(1)
-			}
-			_, _ = os.Stdout.Write(state.Responses[key])
-			return
-		}
-		entry := &observercontract.Entry{}
-		existing, ok := state.Entries[action.QuestionID]
-		if !ok {
-			os.Exit(12)
-		}
-		if json.Unmarshal(existing, entry) != nil {
-			os.Exit(85)
-		}
-		if entry.State == observercontract.StateRetired {
-			os.Exit(11)
-		}
-		if held, ok := state.Receipts[action.ID]; ok {
-			fmt.Fprintf(os.Stderr, "id %q is already held: %s\n", action.ID, held)
-			os.Exit(15)
-		}
-		receipt := &observercontract.Receipt{
-			Envelope: observercontract.Envelope{ContractVersion: observercontract.ContractVersion},
-			Identity: action.Identity, ActionID: action.ID,
-			Status: observercontract.ReceiptInFlight, At: time.Now().UTC().Format(time.RFC3339),
-		}
-		receiptData, _ := json.Marshal(receipt)
-		entry.InFlight = append(entry.InFlight, action.ID)
-		entryData, _ := json.Marshal(entry)
-		state.Entries[entry.ID] = entryData
-		state.Actions[action.ID] = append(json.RawMessage(nil), request.Payload...)
-		state.Receipts[action.ID] = receiptData
-		commit(key, request.Payload, receiptData)
-		if state.TouchOnClaim != "" {
-			f, err := os.OpenFile(state.TouchOnClaim, os.O_APPEND|os.O_WRONLY, 0o644)
-			if err != nil {
-				os.Exit(85)
-			}
-			_, _ = f.WriteString("\n**" + time.Now().UTC().Format(time.RFC3339) + "**\n\nEdited by a worker while the observer decided.\n")
-			_ = f.Close()
-			state.TouchOnClaim = ""
-		}
-		if state.RetireAfterClaim != "" {
-			// Serialized just behind this claim: the retirement reports the
-			// claim as in flight rather than pretending to recall it.
-			retireHelperEntry(&state, state.RetireAfterClaim, "retired behind the claim")
-			state.RetireAfterClaim = ""
-		}
-		if state.CrashClaim > 0 {
-			state.CrashClaim--
-			writeHelperJSON(path, state)
-			os.Exit(1)
-		}
-		writeHelperJSON(path, state)
-		_, _ = os.Stdout.Write(receiptData)
-	case "settle":
-		var receipt observercontract.Receipt
-		if json.Unmarshal(request.Payload, &receipt) != nil {
-			os.Exit(86)
-		}
-		if state.FailSettle > 0 {
-			// Died before committing: nothing changes and the caller sees a
-			// failure it must replay under the same id.
-			state.FailSettle--
-			writeHelperJSON(path, state)
-			os.Exit(1)
-		}
-		key, replayed := replay(request.Payload)
-		if replayed {
-			_, _ = os.Stdout.Write(state.Responses[key])
-			return
-		}
-		held, ok := state.Receipts[receipt.ActionID]
-		if !ok {
-			os.Exit(13)
-		}
-		var previous observercontract.Receipt
-		if json.Unmarshal(held, &previous) != nil || previous.Status == observercontract.ReceiptSettled {
-			os.Exit(1)
-		}
-		// A retired entry still settles its in-flight action; its state is
-		// not touched.
-		var action observercontract.Action
-		if json.Unmarshal(state.Actions[receipt.ActionID], &action) == nil {
-			if existing, ok := state.Entries[action.QuestionID]; ok {
-				entry := &observercontract.Entry{}
-				if json.Unmarshal(existing, entry) != nil {
-					os.Exit(85)
-				}
-				kept := make([]string, 0, len(entry.InFlight))
-				for _, id := range entry.InFlight {
-					if id != receipt.ActionID {
-						kept = append(kept, id)
-					}
-				}
-				entry.InFlight = kept
-				entryData, _ := json.Marshal(entry)
-				state.Entries[entry.ID] = entryData
-			}
-		}
-		state.Receipts[receipt.ActionID] = append(json.RawMessage(nil), request.Payload...)
-		commit(key, request.Payload, request.Payload)
-		writeHelperJSON(path, state)
-		_, _ = os.Stdout.Write(request.Payload)
-	case "retire":
-		payload, _ := json.Marshal(map[string]string{"entry_id": request.EntryID, "reason": request.Reason})
-		key, replayed := replay(payload)
-		if replayed {
-			_, _ = os.Stdout.Write(state.Responses[key])
-			return
-		}
-		if _, ok := state.Entries[request.EntryID]; !ok {
-			os.Exit(12)
-		}
-		retirement := retireHelperEntry(&state, request.EntryID, request.Reason)
-		// retireHelperEntry advanced the revision as its own commit.
-		state.Requests[key] = payload
-		state.Responses[key] = retirement
-		writeHelperJSON(path, state)
-		_, _ = os.Stdout.Write(retirement)
-	default:
-		os.Exit(88)
-	}
-}
-
-// retireHelperEntry retires an entry in the stand-in's state, reporting the
-// actions in flight at that moment, and advances the revision. The caller
-// persists the state.
-func retireHelperEntry(state *observerNotebookState, entryID, reason string) json.RawMessage {
-	entry := &observercontract.Entry{}
-	if json.Unmarshal(state.Entries[entryID], entry) != nil {
-		os.Exit(85)
-	}
-	retirement := &observercontract.Retirement{
-		EntryID: entryID, Reason: reason, At: time.Now().UTC().Format(time.RFC3339),
-		InFlight: append([]string{}, entry.InFlight...), Revision: state.Revision + 1,
-	}
-	entry.State = observercontract.StateRetired
-	entry.Retirement = retirement
-	entryData, _ := json.Marshal(entry)
-	retirementData, _ := json.Marshal(retirement)
-	state.Entries[entryID] = entryData
-	state.Retirements[entryID] = retirementData
-	state.Revision++
-	return retirementData
-}
-
-// retireNotebookEntry retires an entry directly in a state file, the way a
-// person's decision lands in the domain's store outside any run.
-func retireNotebookEntry(path, entryID, reason string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	var state observerNotebookState
-	if err := json.Unmarshal(data, &state); err != nil {
-		return err
-	}
-	if _, ok := state.Entries[entryID]; !ok {
-		return fmt.Errorf("no entry %s", entryID)
-	}
-	retireHelperEntry(&state, entryID, reason)
-	data, err = json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0o600)
+// helperHeld is the notebook a stand-in collector writes to as another
+// process: a worker or a person beside the run.
+func helperHeld(dir, domain, observer string) observercontract.Held {
+	return observercontract.Held{Dir: dir, Identity: observercontract.Identity{Domain: domain, Observer: observer}}
 }
 
 func helperArgsAfterDash() []string {
@@ -1743,18 +1547,6 @@ func helperArgsAfterDash() []string {
 		}
 	}
 	return nil
-}
-
-func writeHelperStdout(value any) {
-	data, _ := json.Marshal(value)
-	_, _ = os.Stdout.Write(data)
-}
-
-func writeHelperJSON(path string, value any) {
-	data, _ := json.Marshal(value)
-	if os.WriteFile(path, data, 0o600) != nil {
-		os.Exit(89)
-	}
 }
 
 func writeJSONFixture(t *testing.T, path string, value any) {

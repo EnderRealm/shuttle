@@ -107,9 +107,8 @@ type validatedCollection struct {
 	Exploration string
 }
 
-// observerNotebook is the one interface a run reads and records through,
-// whether the registration names a domain command or a notebook Shuttle holds
-// (docs/observer-contract.md §8).
+// observerNotebook is the one interface a run reads and records through: the
+// notebook Shuttle holds, or a test's wrapping of it.
 type observerNotebook interface {
 	Revision(ctx context.Context) (int64, error)
 	Entry(ctx context.Context, id string) (*observercontract.Entry, error)
@@ -123,10 +122,7 @@ type observerNotebook interface {
 	Reopen(ctx context.Context, req observercontract.Request, entryID, condition string) (*observercontract.Entry, error)
 }
 
-var (
-	_ observerNotebook = observercontract.CommandNotebook{}
-	_ observerNotebook = observercontract.Held{}
-)
+var _ observerNotebook = observercontract.Held{}
 
 type observerRunState struct {
 	Registration config.Observer
@@ -192,28 +188,17 @@ func validateObserverRegistration(registration config.Observer, runtimeKind, tkC
 	if _, _, _, err := loadObserverDefinition(registration.Definition); err != nil {
 		return fmt.Errorf("definition: %w", err)
 	}
-	type namedCommand struct {
-		name    string
-		command config.Command
+	if err := heldNotebookRegistration(registration); err != nil {
+		return err
 	}
-	commands := []namedCommand{{name: "collector", command: registration.Collector}}
-	if registration.HeldNotebook {
-		if len(registration.Notebook.Argv) != 0 || registration.Notebook.WorkingDir != "" {
-			return errors.New("notebook: must be absent when held_notebook is set; Shuttle holds the notebook")
-		}
-	} else {
-		commands = append(commands, namedCommand{name: "notebook", command: registration.Notebook})
+	if len(registration.Collector.Argv) == 0 {
+		return errors.New("collector.argv: required")
 	}
-	for _, configured := range commands {
-		if len(configured.command.Argv) == 0 {
-			return fmt.Errorf("%s.argv: required", configured.name)
-		}
-		if err := executable(configured.command.Argv[0]); err != nil {
-			return fmt.Errorf("%s.argv[0]: %w", configured.name, err)
-		}
-		if err := directory(configured.command.WorkingDir); err != nil {
-			return fmt.Errorf("%s.working_dir: %w", configured.name, err)
-		}
+	if err := executable(registration.Collector.Argv[0]); err != nil {
+		return fmt.Errorf("collector.argv[0]: %w", err)
+	}
+	if err := directory(registration.Collector.WorkingDir); err != nil {
+		return fmt.Errorf("collector.working_dir: %w", err)
 	}
 	if registration.MaxModelInputBytes < 4096 || registration.MaxModelInputBytes > 1<<20 {
 		return fmt.Errorf("max_model_input_bytes: %d, must be between 4096 and %d", registration.MaxModelInputBytes, 1<<20)
@@ -256,19 +241,38 @@ func validateObserverTickets(tickets *config.ObserverTickets, tkConfig string) e
 	return nil
 }
 
-// newObserverNotebook is the notebook client for one registration: the
-// notebook Shuttle holds for the definition's identity, or the subprocess
-// adapter. The run and the reconciliation of its actions build it the same
-// way, so a replay after a restart reaches the same notebook under the same
-// environment.
-func newObserverNotebook(home string, registration config.Observer, identity observercontract.Identity, env []string) (observerNotebook, error) {
-	if registration.HeldNotebook {
-		return heldNotebook(home, identity)
+// heldNotebookRegistration refuses a registration that does not leave its
+// notebook to Shuttle. A notebook command was the domain-spawned notebook,
+// which is no longer run, so one still configured is refused naming what
+// replaces it rather than ignored.
+func heldNotebookRegistration(registration config.Observer) error {
+	if len(registration.Notebook.Argv) != 0 || registration.Notebook.WorkingDir != "" {
+		return errors.New("notebook: a notebook command is no longer run; remove it and set held_notebook: true so Shuttle holds the notebook")
 	}
-	return observercontract.CommandNotebook{
-		Argv: registration.Notebook.Argv, Dir: registration.Notebook.WorkingDir,
-		Env: env, Timeout: time.Duration(registration.TimeoutSeconds) * time.Second,
-	}, nil
+	if !registration.HeldNotebook {
+		return errors.New("held_notebook: must be true; Shuttle holds every observer's notebook")
+	}
+	return nil
+}
+
+// newObserverNotebook is the notebook Shuttle holds for the definition's
+// identity. The run and the reconciliation of its actions build it the same
+// way, so a replay after a restart reaches the same notebook.
+func newObserverNotebook(home string, registration config.Observer, identity observercontract.Identity) (observerNotebook, error) {
+	if err := heldNotebookRegistration(registration); err != nil {
+		return nil, err
+	}
+	return heldNotebook(home, identity)
+}
+
+// openNotebook is newObserverNotebook for a run or a reconciliation, wrapped
+// when a test has asked for it.
+func (p *Pipeline) openNotebook(registration config.Observer, identity observercontract.Identity) (observerNotebook, error) {
+	notebook, err := newObserverNotebook(p.Home, registration, identity)
+	if err != nil || p.wrapNotebook == nil {
+		return notebook, err
+	}
+	return p.wrapNotebook(notebook), nil
 }
 
 func heldNotebook(home string, identity observercontract.Identity) (observercontract.Held, error) {
@@ -330,10 +334,9 @@ func heldRegistration(cfg *config.Config, identity observercontract.Identity) (c
 // ObserverEntries lists every entry of the observer registered under name in
 // config.json, retired and answered ones included. The notebook is built as a
 // run builds it: the one Shuttle holds under home for the definition's
-// identity, or the domain command with a run's minimal environment, its HOME
-// homeDir and its zone UTC since no agent's trigger names one here. It is the
-// operator's local read; the observer door reads nothing out (§12).
-func ObserverEntries(ctx context.Context, home, homeDir string, cfg *config.Config, name string) ([]*observercontract.Entry, error) {
+// identity. It is the operator's local read; the observer door reads nothing
+// out (§12).
+func ObserverEntries(ctx context.Context, home string, cfg *config.Config, name string) ([]*observercontract.Entry, error) {
 	registration, ok := cfg.Observers[name]
 	if !ok {
 		return nil, fmt.Errorf("observer %q is not registered in config.json", name)
@@ -342,7 +345,7 @@ func ObserverEntries(ctx context.Context, home, homeDir string, cfg *config.Conf
 	if err != nil {
 		return nil, fmt.Errorf("observer %q definition: %w", name, err)
 	}
-	notebook, err := newObserverNotebook(home, registration, definition.Identity, domainCommandEnv(homeDir, time.UTC))
+	notebook, err := newObserverNotebook(home, registration, definition.Identity)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +404,7 @@ func (p *Pipeline) collectObserver(ctx context.Context, def *agentdef.Definition
 	}
 
 	env := domainCommandEnv(p.HomeDir, run.Loc)
-	notebook, err := newObserverNotebook(p.Home, registration, definition.Identity, env)
+	notebook, err := p.openNotebook(registration, definition.Identity)
 	if err != nil {
 		return nil, &observerCollectionError{Status: "invalid-configuration", Err: err}
 	}

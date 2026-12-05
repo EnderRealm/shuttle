@@ -20,21 +20,11 @@ import (
 	observercontract "shuttle/internal/observer"
 )
 
-// registerHeldObserver registers an observer as registerObserver does, then
-// names the notebook Shuttle holds in place of the stand-in notebook command,
-// and returns that notebook.
+// registerHeldObserver registers an observer as registerObserver does and
+// returns the notebook Shuttle holds for it.
 func registerHeldObserver(t *testing.T, f *liveFixture, name string, identity observercontract.Identity, questions []string, evidence []*observercontract.Bundle) observercontract.Held {
 	t.Helper()
-	registerObserver(t, f, name, identity, questions, evidence)
-	registration := f.pipeline.Config.Observers[name]
-	registration.Notebook = config.Command{}
-	registration.HeldNotebook = true
-	f.pipeline.Config.Observers[name] = registration
-	dir, err := heldNotebookDir(f.root, identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return observercontract.Held{Dir: dir, Identity: identity}
+	return registerObserver(t, f, name, identity, questions, evidence).held
 }
 
 func registerHeldQuestion(t *testing.T, held observercontract.Held, question *observercontract.Question) {
@@ -303,7 +293,7 @@ func TestHeldNotebookRefusesAnAliasedOwner(t *testing.T) {
 	}
 
 	registration := f.pipeline.Config.Observers["fixture"]
-	notebook, err := newObserverNotebook(f.root, registration, alias, nil)
+	notebook, err := newObserverNotebook(f.root, registration, alias)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,21 +310,68 @@ func TestHeldNotebookRefusesAnAliasedOwner(t *testing.T) {
 	}
 }
 
-// A held notebook replaces the notebook command; a registration naming both
-// is refused rather than one of them silently winning.
-func TestHeldNotebookRegistrationNamesNoCommand(t *testing.T) {
+// Shuttle holds every observer's notebook. A registration still naming a
+// notebook command, with held_notebook or without it, is refused naming what
+// to set instead, and so is one naming no notebook at all; a run of it is
+// refused before anything is collected, and the listing reads nothing.
+func TestRegistrationRefusesNotebookCommand(t *testing.T) {
+	ctx := context.Background()
 	f := newLiveFixture(t, "success")
 	question := harnessQuestion(t)
-	registerHeldObserver(t, f, "fixture", question.Identity, []string{question.ID}, nil)
+	held := registerHeldObserver(t, f, "fixture", question.Identity, []string{question.ID}, nil)
 	registration := f.pipeline.Config.Observers["fixture"]
-	if err := validateObserverRegistration(registration, f.def.Manifest.Runtime.Kind, ""); err != nil {
-		t.Fatalf("held registration without a notebook command: %v", err)
+	kind := f.def.Manifest.Runtime.Kind
+	if err := validateObserverRegistration(registration, kind, ""); err != nil {
+		t.Fatalf("held registration: %v", err)
 	}
-	registration.Notebook = registration.Collector
-	if err := validateObserverRegistration(registration, f.def.Manifest.Runtime.Kind, ""); err == nil || !strings.Contains(err.Error(), "held_notebook") {
-		t.Fatalf("held registration with a notebook command: %v, want it refused", err)
+	command := registration.Collector
+	for _, test := range []struct {
+		name     string
+		notebook config.Command
+		held     bool
+		want     string
+	}{
+		{name: "a notebook command", notebook: command, want: "notebook command is no longer run; remove it and set held_notebook: true"},
+		{name: "a notebook command beside held_notebook", notebook: command, held: true, want: "notebook command is no longer run; remove it and set held_notebook: true"},
+		{name: "a notebook working directory alone", notebook: config.Command{WorkingDir: command.WorkingDir}, held: true, want: "notebook command is no longer run; remove it and set held_notebook: true"},
+		{name: "no notebook", want: "held_notebook: must be true"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			refused := registration
+			refused.Notebook = test.notebook
+			refused.HeldNotebook = test.held
+			if err := validateObserverRegistration(refused, kind, ""); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validate = %v, want it refused naming %q", err, test.want)
+			}
+			if _, err := newObserverNotebook(f.root, refused, question.Identity); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("notebook = %v, want it refused naming %q", err, test.want)
+			}
+			f.pipeline.Config.Observers["fixture"] = refused
+			defer func() { f.pipeline.Config.Observers["fixture"] = registration }()
+			if _, err := ObserverEntries(ctx, f.root, f.pipeline.Config, "fixture"); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("list = %v, want it refused naming %q", err, test.want)
+			}
+		})
 	}
-	if _, err := heldNotebookDir(f.root, observercontract.Identity{Domain: "..", Observer: "mead"}); err == nil {
+	observerAgent(f, "fixture")
+	installObserverModel(t, f, map[string]any{"silent": true, "assessments": []any{}, "actions": []any{}}, "")
+	refused := registration
+	refused.Notebook = command
+	f.pipeline.Config.Observers["fixture"] = refused
+	run := f.claim(t, ledger.TriggerManual)
+	if _, err := f.pipeline.Run(ctx, f.def, run, Options{}); err == nil || !strings.Contains(err.Error(), "held_notebook") {
+		t.Fatalf("run = %v, want it refused naming held_notebook", err)
+	}
+	if row, err := f.store.Get(run.ID); err != nil || row.Status != ledger.StatusFailed {
+		t.Fatalf("row = %+v, %v; want the run failed", row, err)
+	}
+	if _, err := os.Stat(held.Dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("notebook %s: %v, want nothing opened for a refused registration", held.Dir, err)
+	}
+}
+
+func TestHeldNotebookDirRefusesDotDot(t *testing.T) {
+	if _, err := heldNotebookDir(t.TempDir(), observercontract.Identity{Domain: "..", Observer: "mead"}); err == nil {
 		t.Fatal("an identity of .. named a held notebook outside the notebooks root")
 	}
 }

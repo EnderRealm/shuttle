@@ -1001,7 +1001,7 @@ func (p *Pipeline) ReconcileObserverActions(ctx context.Context, def *agentdef.D
 	if err != nil {
 		return err
 	}
-	notebook, err := newObserverNotebook(p.Home, registration, definition.Identity, domainCommandEnv(p.HomeDir, loc))
+	notebook, err := p.openNotebook(registration, definition.Identity)
 	if err != nil {
 		return err
 	}

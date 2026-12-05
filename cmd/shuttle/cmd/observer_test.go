@@ -40,11 +40,11 @@ const observerManifest = `{
 }`
 
 // observerEnv is a complete operator installation for the fixture observer: a
-// state root, the agent, config.json naming the domain commands by absolute
-// path, a stand-in claude that answers the auth probe and then writes a silent
-// observer output, and a stand-in srt that execs its argv. The domain commands
-// record the directory and environment they ran with under domainCalls so the
-// test can show neither came from this process.
+// state root, the agent, config.json naming the collector by absolute path and
+// the notebook Shuttle holds, a stand-in claude that answers the auth probe and
+// then writes a silent observer output, and a stand-in srt that execs its argv.
+// The collector records the directory and environment it ran with under
+// domainCalls so the test can show neither came from this process.
 type observerEnv struct {
 	domainRoot  string
 	domainCalls string
@@ -64,6 +64,9 @@ func newObserverEnv(t *testing.T) *observerEnv {
 	}
 	t.Cleanup(func() { os.RemoveAll(root) })
 	t.Setenv("SHUTTLE_HOME", root)
+	// A held notebook has the daemon serve the observer door, whose socket
+	// has to fit the 104-byte sun_path limit.
+	t.Setenv(config.EnvObserverSocket, filepath.Join(root, "observer", "door.sock"))
 
 	domainRoot := filepath.Join(root, "domain")
 	if err := os.MkdirAll(domainRoot, 0o755); err != nil {
@@ -74,14 +77,6 @@ func newObserverEnv(t *testing.T) *observerEnv {
 cat >/dev/null
 printf 'collector %%s [%%s]\n' "$(pwd -P)" "$SHUTTLE_PROJECT_SECRET" >> %q
 printf '%%s\n' '{"status":"empty","evidence":[],"exploration":"Nothing moved in the window."}'
-`, domainCalls))
-	writeScript(t, filepath.Join(root, "notebook"), fmt.Sprintf(`#!/bin/sh
-request=$(cat)
-printf 'notebook %%s [%%s]\n' "$(pwd -P)" "$SHUTTLE_PROJECT_SECRET" >> %q
-case "$request" in
-  *'"operation":"list"'*) printf '%%s\n' '{"entries":[]}' ;;
-  *) printf '%%s\n' '{"revision":0}' ;;
-esac
 `, domainCalls))
 	definition := filepath.Join(root, "definition.json")
 	if err := os.WriteFile(definition, []byte(`{
@@ -120,7 +115,7 @@ exec "$@"
     "fixture": {
       "definition": %q,
       "collector": {"argv": [%q], "working_dir": %q},
-      "notebook": {"argv": [%q], "working_dir": %q},
+      "held_notebook": true,
       "data_policy": "cloud",
       "deny_read": [%q],
       "max_model_input_bytes": 8192,
@@ -129,7 +124,6 @@ exec "$@"
   }
 }`, filepath.Join(root, "claude"), filepath.Join(root, "srt"), definition,
 		filepath.Join(root, "collector"), domainRoot,
-		filepath.Join(root, "notebook"), domainRoot,
 		filepath.Join(domainRoot, "store")))
 
 	// The real pipeline constructor, with only the Keychain lookup replaced:
@@ -147,7 +141,7 @@ exec "$@"
 
 	// Neither entry point may lean on the shell's cwd or its environment: the
 	// process runs from an unrelated directory carrying a variable that must
-	// not reach a domain command.
+	// not reach the collector.
 	t.Chdir(t.TempDir())
 	t.Setenv("SHUTTLE_PROJECT_SECRET", "must-not-cross")
 	return &observerEnv{domainRoot: domainRoot, domainCalls: domainCalls}
@@ -161,8 +155,8 @@ func writeScript(t *testing.T, path, body string) {
 }
 
 // assertObserverRun checks the retained record of one completed observer run:
-// the ledger row, the artifacts the run keeps, and that both domain commands
-// ran from their configured directory with a built environment.
+// the ledger row, the artifacts the run keeps, and that the collector ran from
+// its configured directory with a built environment.
 func (e *observerEnv) assertObserverRun(t *testing.T, run *ledger.Run) {
 	t.Helper()
 	if run.Status != ledger.StatusCompleted || !run.Silent || !run.RunDir.Valid {
@@ -204,17 +198,8 @@ func (e *observerEnv) assertObserverRun(t *testing.T, run *ledger.Run) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
-	seen := map[string]bool{}
-	for _, line := range lines {
-		fields := strings.SplitN(line, " ", 3)
-		if len(fields) != 3 || fields[1] != wantDir || fields[2] != "[]" {
-			t.Fatalf("domain command ran with %q, want cwd %s and no inherited environment", line, wantDir)
-		}
-		seen[fields[0]] = true
-	}
-	if !seen["collector"] || !seen["notebook"] {
-		t.Fatalf("domain calls = %q, want both the collector and the notebook", calls)
+	if got := strings.TrimSpace(string(calls)); got != "collector "+wantDir+" []" {
+		t.Fatalf("domain calls = %q, want one collector call from %s with no inherited environment", got, wantDir)
 	}
 }
 
@@ -385,29 +370,5 @@ func TestObserverListPrintsEntries(t *testing.T) {
 
 	if _, err := execObserver(t, "", "list", "unregistered"); err == nil || !strings.Contains(err.Error(), `"unregistered" is not registered`) {
 		t.Fatalf("list of an unregistered observer: %v", err)
-	}
-}
-
-// A registration naming a domain command is listed through that command,
-// from its working directory and with a built environment, as a run calls it.
-func TestObserverListReadsTheDomainNotebook(t *testing.T) {
-	env := newObserverEnv(t)
-	out, err := execObserver(t, "", "list", "fixture")
-	if err != nil {
-		t.Fatalf("list: %v", err)
-	}
-	if strings.TrimSpace(out) != "[]" {
-		t.Fatalf("list printed %q, want the adapter's empty listing", out)
-	}
-	calls, err := os.ReadFile(env.domainCalls)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantDir, err := filepath.EvalSymlinks(env.domainRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.TrimSpace(string(calls)); got != "notebook "+wantDir+" []" {
-		t.Fatalf("domain calls = %q, want one notebook call from %s with no inherited environment", got, wantDir)
 	}
 }

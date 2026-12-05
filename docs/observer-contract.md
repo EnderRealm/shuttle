@@ -3,11 +3,10 @@
 Status: written 2026-09-09 alongside `internal/observer`, which is the executable
 half of this document. Where the two disagree the code is right and this file is
 stale. The contract package contains validation, a reference notebook, two
-domains' fixtures, the language-neutral conformance suite, the subprocess
-notebook client, the notebook Shuttle holds and the door its authors reach it
-through. `internal/runner` wires both
-notebooks and the collector boundary to the same manual and scheduled pipeline
-used by the daily agent.
+domains' fixtures, the language-neutral conformance suite, the notebook
+Shuttle holds and the door its authors reach it through. `internal/runner`
+wires that notebook and the collector boundary to the same manual and
+scheduled pipeline used by the daily agent.
 `observer/v1` is unreleased on those terms — no records exist under it and no
 domain adapter reads it — so a correction to the shape is still made in place; a
 version pins a shape once there are records written under it to read. That is
@@ -194,26 +193,25 @@ fills in a window would be reporting a measurement nobody declared, and one that
 stamped an unstated author with the observer's identity would be reporting a
 proposal as a decision.
 
-The registration is a payload through the adapter and that is the entire
-interface. A worker does not read the notebook, does not see the observer's
-other questions, and does not learn what has already been concluded about the
-subject; it declares what its own change should do and hands that over. The
+The registration is a payload through the observer door (§12) and that is the
+entire interface. A worker does not read the notebook, does not see the
+observer's other questions, and does not learn what has already been concluded
+about the subject; it declares what its own change should do and hands that over. The
 notebook is likewise never a prompt input for the observed subject — watching is
 one direction. That is what "without inheriting the observer's context" means
-here: two stores, one payload between them, and no path back. For a notebook
-Shuttle holds, the payload goes through the observer door (§12).
+here: two stores, one payload between them, and no path back.
 
-## 5. Domain ownership and the adapter protocol
+## 5. Domain ownership and the notebook Shuttle holds
 
-The notebook is the domain's. A domain persists entries however it already stores
-things — a TOML file, a table, a directory of markdown — and shuttle supplies the
-wire format, the validation and the state transitions it applies on the way in.
-`Notebook` in `adapter.go` is that protocol and `Memory` is the reference
-implementation both fixture domains are exercised against, so an adapter has
-something to match rather than a paragraph to interpret.
+A domain owns its sources and the collector that reads them (§10). The notebook
+— what was asked about them, what was read and what was believed — is held by
+Shuttle, one per observer identity, and shuttle supplies the wire format, the
+validation and the state transitions it applies on the way in. `Notebook` in
+`adapter.go` is that protocol and `Memory` is the reference implementation both
+fixture domains are exercised against.
 
-A domain may instead leave the notebook to Shuttle. `Held` in `held.go` is a
-notebook Shuttle holds itself, with `Memory`'s rules rather than a copy of them:
+`Held` in `held.go` is the notebook Shuttle holds, with `Memory`'s rules rather
+than a copy of them:
 every operation loads the notebook into a `Memory`, applies the operation there,
 and writes back only what an accepted mutation changed. It is one git repository
 per observer identity, at `<state root>/notebooks/<domain>/<observer>` (by default
@@ -245,7 +243,8 @@ under `~/.shuttle`), and it is never rebuilt from anywhere else:
   pushed by the end of every observer run that reaches its model, of every
   reconciliation that writes to it, and of every write the door applies
   between runs (§12). A `local-only` registration's notebook is never pushed,
-  whatever remote it has. A failed push is recorded in
+  whatever remote it has, and a notebook whose data must stay on the machine
+  is simply one with no `origin`. A failed push is recorded in
   `observer-result.json` as `notebook_push: failed` with the git error, and
   logged; it does not fail the run, since the commits are durable locally and
   the next push carries them.
@@ -266,15 +265,13 @@ The protocol in one place:
   correction: the row that was believed is the one corrected, so every
   correction of it names that row. An entry's `corrected` lists, ascending, the
   positions some correction names. It is derived from the rows every time the
-  entry is read — never stored, so marking a row corrected never edits it — and
-  shuttle derives it from an adapter's response rather than taking it, so an
-  adapter need not store it either.
+  entry is read — never stored, so marking a row corrected never edits it.
 - **Duplicate request ids.** A repeat with the same content returns the original
   outcome; the same id with changed content is refused. The request id is checked
   before the revision, because a replay after an uncertain response necessarily
   carries the revision the caller last saw. Request ids are scoped to the
-  identity that issued them — an adapter keys its request log by observer and id
-  together — so an id need only be unique to its own observer.
+  identity that issued them — the notebook keys its request log by observer and
+  id together — so an id need only be unique to its own observer.
 - **Explicit retirement**, with a reason.
 - **Replay after uncertainty.** A caller that never saw its response repeats the
   request under the same id. A claim whose ticket write may or may not have
@@ -327,57 +324,21 @@ cache and is not rebuilt.
   The notebook holds no secrets and no transcript text; it holds readings,
   references and the observer's prose.
 
-## 8. Domain-command transport
+## 8. Naming the notebook, and refusal exits
 
-A registration names its notebook one of two ways. `"held_notebook": true` names
-the notebook Shuttle holds for the definition's identity (§5); Shuttle calls it
-in-process through the same interface, with no command, no wire and no exit
-codes, and a registration that also carries a `notebook` command is refused.
-Otherwise the notebook is a domain command, as below. The command transport stays
-supported while a domain's notebook is still its own.
+A registration names its notebook with `"held_notebook": true`: the notebook
+Shuttle holds for the definition's identity (§5). Shuttle calls it in-process,
+with no command and no wire between them, and it is the only notebook a
+registration can name. A registration that still carries a `notebook` command —
+the domain-spawned notebook that came before the held one — is refused naming
+`notebook` and saying to set `held_notebook: true` instead, and one with neither
+is refused naming `held_notebook`. The refusal stops a run before anything is
+collected, a reconciliation before anything is replayed, and `shuttle observer
+list` before any notebook is opened.
 
-An adapter is a spawned domain command, configured by the operator. Shuttle
-starts it directly rather than through a shell, writes exactly one JSON request
-to stdin, closes stdin, and reads exactly one JSON response from stdout. Each
-invocation is one operation against the domain-owned notebook; persistence and
-serialization across invocations belong to the adapter. Diagnostics go to
-stderr and never share stdout with the response.
-
-Validation stays on the shuttle side of the boundary in both directions.
-Shuttle validates a payload before placing it in a request and validates a
-successful response before using it. An adapter parses JSON and implements the
-notebook behaviour, but does not reproduce `checkQualified`, `checkDay` or any
-other payload validation. There is deliberately no JSON Schema or second
-validator for an adapter to keep in sync. Mead's validation of its own TOML
-store is separate from this wire-payload validation.
-
-Every request is an object with an `operation` string. The operation names and
-their additional fields are:
-
-| Operation | Request fields | Successful stdout |
-|---|---|---|
-| `revision` | none | `{"revision":<integer>}` |
-| `entry` | `entry_id` | the Entry payload |
-| `list` | none | `{"entries":[<Entry>,...]}`, every entry, retired and answered ones included, ordered by id |
-| `register` | `request`, `payload` (Question) | the Entry payload |
-| `activate` | `request`, `payload` (Experiment) | the Entry payload |
-| `record` | `request`, `payload` (Assessment) | the Entry payload |
-| `claim` | `request`, `payload` (Action) | the Receipt payload |
-| `settle` | `request`, `payload` (Receipt) | the Receipt payload |
-| `retire` | `request`, `entry_id`, `reason` | a Retirement object |
-| `reopen` | `request`, `entry_id`, `condition` | the Entry payload |
-
-`request` has `identity`, `revision` and `request_id`, using the same JSON names
-as the conformance data. `payload` is the already validated `observer/v1`
-object, not a path; paths belong only to the conformance files that load those
-objects. Retirement has the fields `entry_id`, `reason`, `at`, `in_flight` and
-`revision`. Each entry in a `list` response is validated as an `entry`
-response is, and the listing is refused unless its ids ascend bytewise with
-none repeated. An adapter that does not implement `list` fails every run's
-snapshot as `notebook-failed` (§10) until it does.
-
-Exit status carries the sentinel refusal class. On a refusal stdout is empty and
-stderr may contain a diagnostic:
+A refusal carries its sentinel class, and each class has an exit status. The
+observer door reports a refusal by this table, and `shuttle observer` exits with
+it (§12):
 
 | Exit | Refusal |
 |---:|---|
@@ -388,23 +349,18 @@ stderr may contain a diagnostic:
 | 14 | request id reused with changed content (`ErrRequestConflict`) |
 | 15 | action id already held (`ErrActionHeld`) — a claim under an id already in flight or settled |
 
-The observer door reports a refusal by this table too, and `shuttle observer`
-exits with it (§12).
+Any other failure — the notebook's storage, a git error — is not a contract
+refusal and is never translated into one of these exits.
 
-Exit 0 means stdout holds the successful response. Exit 1 is an adapter or
-storage failure, not a contract refusal. A signal, timeout, malformed stdout,
-extra stdout or a payload that fails shuttle's response validation is likewise
-a runtime failure and is never translated into one of the sentinel exits.
-
-## 9. Adapter conformance
+## 9. Conformance
 
 The published suite is under
 `internal/observer/testdata/conformance`. `manifest.json` is the complete,
 ordered list of scenario files under `scenarios/`; the Go runner fails if the
 manifest names a missing file or the directory contains an unlisted one.
 Payload paths in a scenario are relative to its file and resolve under
-`internal/observer/testdata`, so another language reads the same JSON fixtures
-that the Go runner gives to `Memory`.
+`internal/observer/testdata`, the same JSON fixtures the Go runner gives to
+`Memory` and to `Held`.
 
 A scenario has a name and ordered steps:
 
@@ -435,10 +391,10 @@ A scenario has a name and ordered steps:
 }
 ```
 
-Each step names one of the transport operations and the outcome it must
-produce. `status` is `ok` or `refused`; a refusal also names one of
-`stale-revision`, `retired`, `no-entry`, `not-claimed`, `request-conflict`
-or `action-held`. `revision` is the notebook revision after the operation.
+Each step names one of the notebook's operations (`Notebook` in `adapter.go`)
+and the outcome it must produce. `status` is `ok` or `refused`; a refusal also
+names one of `stale-revision`, `retired`, `no-entry`, `not-claimed`,
+`request-conflict` or `action-held`. `revision` is the notebook revision after the operation.
 Entry expectations project the stable protocol facts used by these scenarios:
 `id`, `state`, optional `experiment_status`, ordered observations as `at` and
 `outcome`, and ordered `in_flight` ids. A `list` step expects `entries`, those
@@ -448,10 +404,10 @@ timestamp in a direct expectation. `{"same_as":3}` means the complete outcome,
 including such a generated timestamp, must equal the third step's actual
 outcome exactly; step numbers are one-based.
 
-An adapter demonstrates conformance by running every manifested scenario
-against a fresh notebook and comparing every step in order. It must report a
-difference with the scenario name, one-based step index, operation and expected
-and actual outcomes. Passing the payload validators alone is not conformance:
+A notebook demonstrates conformance by running every manifested scenario
+against a fresh notebook and comparing every step in order; `Memory` and `Held`
+both do. A run must report a difference with the scenario name, one-based step
+index, operation and expected and actual outcomes. Passing the payload validators alone is not conformance:
 the scenarios are what exercise stale-write refusal, idempotent replay,
 request-id scoping, append-only observations and claim/retirement ordering.
 
@@ -470,10 +426,7 @@ in model-authored output or the agent prompt:
         "argv": ["/absolute/path/to/collector", "collect"],
         "working_dir": "/absolute/domain/root"
       },
-      "notebook": {
-        "argv": ["/absolute/path/to/notebook-adapter"],
-        "working_dir": "/absolute/domain/root"
-      },
+      "held_notebook": true,
       "data_policy": "cloud",
       "deny_read": ["/absolute/domain/store"],
       "max_model_input_bytes": 65536,
@@ -498,13 +451,13 @@ absolute path to a loadable tk config, since the store is opened from its
 block applies nothing: every action is retained and refused with the reason
 `ticket output is not configured for this observer`.
 
-Both commands — the collector alone, for a held notebook — are executed directly
-as argv, never through a shell, from their declared working directories and with
-a minimal environment. A registration marked `local-only` is refused before a
-Claude run or auth probe; adding a local runtime is separate work. Every
-registration names at least one absolute domain store root in `deny_read`; every
-observer run denies the union across all registrations, so a cloud observer
-cannot read another observer's local-only store. A denied root inside the run
+The collector is executed directly as argv, never through a shell, from its
+declared working directory and with a minimal environment. A registration
+marked `local-only` is refused before a Claude run or auth probe; adding a local
+runtime is separate work. Every registration names at least one absolute domain
+store root in `deny_read`; every observer run denies the union across all
+registrations, so a cloud observer cannot read another observer's local-only
+store. A denied root inside the run
 directory is refused because the run-directory allowance would reopen it. The
 observer definition is strict `observer-run/v1` JSON with `revision`,
 `identity`, `questions` and `instructions`. `questions` is still validated —
@@ -555,9 +508,9 @@ Delivery retry reads the original output capabilities retained in `run.json`;
 turning email on in a later agent definition cannot promote a historical
 file-only report into a message it was never validated to send.
 
-Validated assessments are recorded through the notebook adapter with request
-ids derived from the immutable run id and assessment position. The same request
-and revision are replayed once after an uncertain adapter failure. Stale
+Validated assessments are recorded in the notebook with request ids derived
+from the immutable run id and assessment position. The same request and
+revision are replayed once after a failure whose outcome is uncertain. Stale
 revisions, retired entries and changed content under a request id are surfaced;
 none is rewritten against a newer revision. `observer-result.json`,
 `observer/validated.json` and `applied.json` retain the collection outcome,
@@ -618,7 +571,7 @@ widen it, target another ticket, or stand in for a person's decision.
   and a new proposal needs its own id. A mechanical failure ahead of the claim
   (an unreadable ticket, a notebook that moved twice) records `failed` and
   leaves the action at its stage for reconciliation, as does a claim the
-  adapter still fails after its replay; the remaining actions are driven
+  notebook still fails after its replay; the remaining actions are driven
   before the run fails. Every stage is recorded in `applied.json` with the
   reason for a refusal or failure, and `observer-result.json` counts applied,
   refused and failed.
@@ -769,8 +722,8 @@ shuttle observer list <name>
 - **The one read is local.** `shuttle observer list <name>` does not use the
   door. It is the operator's: it loads config.json, takes the registration
   named `<name>`, loads its definition and builds the notebook exactly as a run
-  does — the one held under the state root, or the §8 command adapter with a
-  run's minimal environment — and prints every entry of the definition's
+  does — the one held under the state root, a registration naming a notebook
+  command refused as §8 refuses it — and prints every entry of the definition's
   identity as a JSON array of `id`, `state`, `author` and `latest` (the outcome
   and `at` of the last observation, or null). A question's author is the one
   it declares; an entry a finding opened is authored by the observer. A hosted

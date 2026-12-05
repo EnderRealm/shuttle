@@ -53,9 +53,9 @@ operator's own uid; any other caller is refused naming author.kind.
 list is the one read, and it is local and the operator's: it does not use the
 door, which reads nothing out. It reads the notebook of the observer registered
 under <name> in config.json as a run reads it — the one Shuttle holds under the
-state root, or the registration's notebook command — and prints every entry,
-retired and answered ones included, as a JSON array of id, state, author and
-the outcome and time of the latest observation.
+state root — and prints every entry, retired and answered ones included, as a
+JSON array of id, state, author and the outcome and time of the latest
+observation.
 
 A payload is an observer/v1 object, read from the file named or from stdin. The
 request id makes a repeat safe: the same call again returns the original
@@ -162,11 +162,7 @@ var observerListCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		homeDir, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		entries, err := runner.ObserverEntries(cmd.Context(), home, homeDir, cfg, args[0])
+		entries, err := runner.ObserverEntries(cmd.Context(), home, cfg, args[0])
 		if err != nil {
 			return err
 		}

@@ -2,9 +2,11 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,10 +17,10 @@ import (
 
 // failedRecordEnv turns the fixture observer into one whose run fails on the
 // notebook: the collector returns the harness finding's evidence, the model
-// assesses it, and the notebook refuses the record twice — the run's attempt
-// and its replay — before it admits it. The run is left failed with its
-// assessment unrecorded, which is what reconcile resumes.
-func failedRecordEnv(t *testing.T) {
+// assesses it, and the held notebook's commits fail — the run's attempt and
+// its replay — until the returned function clears the fault. The run is left
+// failed with its assessment unrecorded, which is what reconcile resumes.
+func failedRecordEnv(t *testing.T) (clear func()) {
 	t.Helper()
 	// Read before the fixture moves the process to an unrelated directory.
 	data, err := os.ReadFile(filepath.Join("..", "..", "..", "internal", "observer", "testdata", "harness", "assessment-unprompted.json"))
@@ -28,10 +30,6 @@ func failedRecordEnv(t *testing.T) {
 	env := newObserverEnv(t)
 	root := filepath.Dir(env.domainRoot)
 	finding, err := observercontract.ValidateAssessment(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	state, err := observercontract.TransitionFrom(observercontract.StateObserving, finding.Outcome)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,10 +51,6 @@ func failedRecordEnv(t *testing.T) {
 	output := writeJSON("observer-output.json", map[string]any{
 		"silent": true, "assessments": []any{finding}, "actions": []any{},
 	})
-	entry := writeJSON("entry.json", observercontract.Entry{
-		ID: finding.EntryID(), Identity: finding.Identity, Finding: finding.Finding, State: state,
-		Observations: []*observercontract.Assessment{finding}, InFlight: []string{},
-	})
 	identity := finding.Identity
 	if err := os.WriteFile(filepath.Join(root, "definition.json"), []byte(fmt.Sprintf(`{
   "contract_version": "observer-run/v1",
@@ -68,26 +62,21 @@ func failedRecordEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeScript(t, filepath.Join(root, "collector"), fmt.Sprintf("#!/bin/sh\ncat >/dev/null\ncat %q\n", collection))
-	records := filepath.Join(root, "record-attempts")
-	writeScript(t, filepath.Join(root, "notebook"), fmt.Sprintf(`#!/bin/sh
-request=$(cat)
-case "$request" in
-  *'"operation":"record"'*)
-    printf 'record\n' >> %q
-    if [ "$(wc -l < %q)" -le 2 ]; then
-      echo 'notebook store is locked' >&2
-      exit 1
-    fi
-    cat %q
-    ;;
-  *'"operation":"list"'*)
-    printf '%%s\n' '{"entries":[]}'
-    ;;
-  *)
-    printf '%%s\n' '{"revision":0}'
-    ;;
-esac
-`, records, records, entry))
+	// The notebook's repository exists once it is first opened; a
+	// pre-commit hook then refuses every commit until it is removed.
+	held := observercontract.Held{Dir: filepath.Join(root, "notebooks", identity.Domain, identity.Observer), Identity: identity}
+	if _, err := held.Revision(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	hooks := filepath.Join(root, "notebook-hooks")
+	if err := os.MkdirAll(hooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hook := filepath.Join(hooks, "pre-commit")
+	writeScript(t, hook, "#!/bin/sh\necho 'notebook store is locked' >&2\nexit 1\n")
+	if out, err := exec.Command("git", "-C", held.Dir, "config", "core.hooksPath", hooks).CombinedOutput(); err != nil {
+		t.Fatalf("git config: %v: %s", err, out)
+	}
 	calls := filepath.Join(root, "model-calls")
 	writeScript(t, filepath.Join(root, "claude"), fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "--version" ]; then exit 0; fi
@@ -102,6 +91,11 @@ cp %q out/observer.json
 printf '%%s\n' '{"type":"system","subtype":"init","session_id":"observer-cli"}'
 printf '%%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"observer-cli","num_turns":1,"total_cost_usd":0.002}'
 `, calls, calls, output))
+	return func() {
+		if err := os.Remove(hook); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func execReconcile(t *testing.T, runID string) (string, error) {
@@ -118,7 +112,7 @@ func execReconcile(t *testing.T, runID string) (string, error) {
 }
 
 func TestReconcileConvergesAFailedObserverRun(t *testing.T) {
-	failedRecordEnv(t)
+	clearFault := failedRecordEnv(t)
 	rootCmd.SetArgs([]string{"run", "watch", "--slot", yesterday()})
 	t.Cleanup(func() {
 		rootCmd.SetArgs(nil)
@@ -138,6 +132,7 @@ func TestReconcileConvergesAFailedObserverRun(t *testing.T) {
 	}
 	runID, runDir := runs[0].ID, runs[0].RunDir.String
 
+	clearFault()
 	out, err := execReconcile(t, runID)
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)

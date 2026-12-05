@@ -177,7 +177,7 @@ func TestObserverPreflightRefusesLocalOnlyDataBeforeCloudAuth(t *testing.T) {
 	command := config.Command{Argv: []string{p.Config.Paths.ClaudeBin}, WorkingDir: dir}
 	p.Config.Observers = map[string]config.Observer{
 		"local": {
-			Definition: definitionPath, Collector: command, Notebook: command,
+			Definition: definitionPath, Collector: command, HeldNotebook: true,
 			DataPolicy: "local-only", DenyRead: []string{dir + "-domain-store"},
 			MaxModelInputBytes: 4096, TimeoutSeconds: 10,
 		},
@@ -208,7 +208,7 @@ func TestObserverPreflightValidatesEveryRegistrationsDenyRead(t *testing.T) {
 	command := config.Command{Argv: []string{p.Config.Paths.ClaudeBin}, WorkingDir: dir}
 	registration := func(policy string, denyRead []string) config.Observer {
 		return config.Observer{
-			Definition: definitionPath, Collector: command, Notebook: command,
+			Definition: definitionPath, Collector: command, HeldNotebook: true,
 			DataPolicy: policy, DenyRead: denyRead,
 			MaxModelInputBytes: 4096, TimeoutSeconds: 10,
 		}

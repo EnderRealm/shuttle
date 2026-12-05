@@ -40,6 +40,9 @@ const (
 	// that never answers cannot hold a run open.
 	heldGitTimeout = time.Minute
 
+	// heldGitDetailBytes bounds the git output an error quotes.
+	heldGitDetailBytes = 8 << 10
+
 	// heldCommitName and heldCommitEmail are passed with -c on every call: a
 	// launchd job inherits no login-shell configuration, and an unset identity
 	// would fail every mutation.
@@ -47,8 +50,8 @@ const (
 	heldCommitEmail = "shuttle@localhost"
 )
 
-// Held is a notebook Shuttle holds itself rather than reaching through a
-// domain command (docs/observer-contract.md §5). Dir is a git repository of
+// Held is the notebook Shuttle holds for one observer identity
+// (docs/observer-contract.md §5). Dir is a git repository of
 // its own: notebook.json carries the revision, entries/ one file per entry
 // with the actions claimed against it and their receipts, and requests/ one
 // file per applied request id with the outcome a replay returns. Every
@@ -61,10 +64,6 @@ const (
 // that changed and commits them. The lock is what serializes the daemon
 // against `shuttle reconcile`, and it is what keeps Claim and Retire ordered
 // across processes the way Memory's mutex orders them within one.
-//
-// The methods it shares with CommandNotebook match it, so a run reads and
-// records through one interface whichever transport the registration names;
-// Read and Revise are Held's own.
 //
 // Identity is the observer the notebook belongs to. notebook.json records it
 // with the first commit, and every operation, Push included, refuses a
@@ -610,7 +609,7 @@ func (h Held) git(ctx context.Context, args ...string) (string, error) {
 	cmd.Env = append(gitenv.Env(), "GIT_TERMINAL_PROMPT=0")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &limitedBuffer{Buffer: &stderr, N: maxCommandStderrBytes}
+	cmd.Stderr = &limitedBuffer{Buffer: &stderr, N: heldGitDetailBytes}
 	if err := cmd.Run(); err != nil {
 		if bound.Err() != nil {
 			err = bound.Err()
@@ -619,8 +618,8 @@ func (h Held) git(ctx context.Context, args ...string) (string, error) {
 		detail := strings.TrimSpace(stderr.String())
 		if detail == "" {
 			detail = strings.TrimSpace(stdout.String())
-			if len(detail) > maxCommandStderrBytes {
-				detail = detail[:maxCommandStderrBytes]
+			if len(detail) > heldGitDetailBytes {
+				detail = detail[:heldGitDetailBytes]
 			}
 		}
 		if detail != "" {
@@ -629,4 +628,23 @@ func (h Held) git(ctx context.Context, args ...string) (string, error) {
 		return "", fmt.Errorf("notebook %s: git %s: %w", h.Dir, args[0], err)
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+// limitedBuffer keeps the first N bytes written to it and discards the rest
+// while reporting every write as complete, so a chatty git is never blocked.
+type limitedBuffer struct {
+	*bytes.Buffer
+	N int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	original := len(p)
+	if b.N > 0 {
+		if len(p) > b.N {
+			p = p[:b.N]
+		}
+		b.N -= len(p)
+		_, _ = b.Buffer.Write(p)
+	}
+	return original, nil
 }
