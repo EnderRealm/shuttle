@@ -25,15 +25,14 @@ const (
 	reportVerb = "move its report"
 )
 
-// The contract's report moves (§5.8). file is the books epic's
-// (shuttle/project-books-one-79ba): until it lands, file is not a move this
-// host takes, and is refused as any action it does not know.
+// The contract's report moves (§5.8).
 const (
 	reportMovePromote = "promote"
 	reportMoveKeep    = "keep"
 	reportMoveRework  = "rework"
 	reportMoveReturn  = "return"
 	reportMoveClose   = "close"
+	reportMoveFile    = "file"
 	reportMoveUndo    = "undo"
 )
 
@@ -68,14 +67,19 @@ type reportRecord struct {
 }
 
 // reportUndo is the move a report holds to undo: the ticket's status before
-// and after it, and the moved fields before and after it. A change of the
-// fields since, by anyone, leaves After unmatched, which spends it.
+// and after it, the moved fields before and after it, and its parent, the
+// report's book, before and after it. A change of the fields or the parent
+// since, by anyone, leaves After or ParentLeft unmatched, which spends it. A
+// record written before moves carried the parent has neither, and its undo
+// leaves the parent as it is.
 type reportUndo struct {
-	Move   string            `json:"move"`
-	Status ticket.Status     `json:"status"`
-	Left   ticket.Status     `json:"left"`
-	Before map[string]string `json:"before"`
-	After  map[string]string `json:"after"`
+	Move       string            `json:"move"`
+	Status     ticket.Status     `json:"status"`
+	Left       ticket.Status     `json:"left"`
+	Before     map[string]string `json:"before"`
+	After      map[string]string `json:"after"`
+	Parent     *string           `json:"parent,omitempty"`
+	ParentLeft *string           `json:"parent_left,omitempty"`
 }
 
 type ticketReportRequest struct {
@@ -171,8 +175,8 @@ func (c *catalog) reportMoves(t *ticket.Ticket) (groomedAt, reworkAt, decided, b
 
 // handleTicketReport is a person's move on the report a ticket came from
 // (§5.8), or on the finding an observer opened it as (§5.9), written through
-// pkg/ticket: the report's fields and, where the move
-// changes it, the ticket's status, and nothing else. Its refusals come in the
+// pkg/ticket: the report's fields and, where the move changes them, the
+// ticket's status and parent, and nothing else. Its refusals come in the
 // contract's order, and each writes nothing.
 func (s *Service) handleTicketReport(w http.ResponseWriter, r *http.Request, project, slug string) {
 	s.mutateV2(w, r, func(body []byte, _ string) (v2Commit, error) {
@@ -181,18 +185,28 @@ func (s *Service) handleTicketReport(w http.ResponseWriter, r *http.Request, pro
 			return refusedBy(err), nil
 		}
 		switch req.Action {
-		case reportMovePromote, reportMoveKeep, reportMoveRework, reportMoveReturn, reportMoveClose, reportMoveUndo:
+		case reportMovePromote, reportMoveKeep, reportMoveRework, reportMoveReturn, reportMoveClose, reportMoveFile, reportMoveUndo:
 		default:
 			return refused("malformed", "action '%s' is not one of promote, keep, rework, return, close, undo", req.Action), nil
 		}
+		// A file's book is the epic it names, or "" for its null: none.
+		var book string
 		switch {
-		case req.Book != nil:
+		case req.Action != reportMoveFile && req.Book != nil:
 			return refused("malformed", "a %s names no book: only file carries one", req.Action), nil
-		case req.ReadUpdated == nil:
+		case req.Action == reportMoveFile && req.Book == nil:
+			return refused("malformed", "a file names its book, or null for none"), nil
+		case req.Book != nil && string(req.Book) != "null":
+			var ok bool
+			if book, ok = reportString(req.Book); !ok || !failsTicket.MatchString(book) {
+				return refused("malformed", "a file's book is not <project>/<slug> or null"), nil
+			}
+		}
+		if req.ReadUpdated == nil {
 			return refused("malformed", "read_updated is null"), nil
 		}
 		return s.writeTicket(project, slug, func(tx *ledger.WeftTx, c *catalog, id string) (bool, error) {
-			return true, s.moveReport(tx, c, id, *req.ReadUpdated, req.Action)
+			return true, s.moveReport(tx, c, id, *req.ReadUpdated, req.Action, book)
 		})
 	})
 }
@@ -200,8 +214,8 @@ func (s *Service) handleTicketReport(w http.ResponseWriter, r *http.Request, pro
 // moveReport guards the ticket under the state lock, so no dispatch lands
 // between the guard and the write, holds it as tk reads it now to what the
 // client read, then makes the move and writes the ticket through
-// pkg/ticket's edit path.
-func (s *Service) moveReport(tx *ledger.WeftTx, c *catalog, id string, read time.Time, move string) error {
+// pkg/ticket's edit path. book is a file's epic, "" for none.
+func (s *Service) moveReport(tx *ledger.WeftTx, c *catalog, id string, read time.Time, move, book string) error {
 	t, err := c.store.Get(id)
 	if err != nil {
 		return err
@@ -222,11 +236,17 @@ func (s *Service) moveReport(tx *ledger.WeftTx, c *catalog, id string, read time
 			"%s was updated at %s and the move read it at %s: read it again and decide again",
 			id, formatTime(t.Updated), formatTime(read))}
 	}
+	if book != "" {
+		if epic, ok := c.snap.Get(book); !ok || bookIssue(epic) != "" {
+			return &ledger.WeftRefusal{Code: "book_not_found", Message: fmt.Sprintf(
+				"no open book has the epic %s: file the report into an open book or into none", book)}
+		}
+	}
 	found := t.Status
 	if move == reportMoveUndo {
 		err = undoReportMove(t)
 	} else {
-		err = makeReportMove(t, move)
+		err = makeReportMove(t, move, book)
 	}
 	if err != nil {
 		return err
@@ -244,8 +264,9 @@ func (s *Service) moveReport(tx *ledger.WeftTx, c *catalog, id string, read time
 }
 
 // makeReportMove is a move but undo on t, refused where the report or the
-// ticket's status does not admit it, and recorded as the move to undo.
-func makeReportMove(t *ticket.Ticket, move string) error {
+// ticket's status does not admit it, and recorded as the move to undo. book is
+// a file's epic, "" for none.
+func makeReportMove(t *ticket.Ticket, move, book string) error {
 	// A finding carries no state until a move writes one: it is groomed from
 	// its opening (§5.9).
 	id, state := t.ID, cmp.Or(t.Extra[reportStateField], reportStateGroomed)
@@ -257,7 +278,7 @@ func makeReportMove(t *ticket.Ticket, move string) error {
 		return refuse("the report on %s is being groomed: %s waits until it is groomed", id, move)
 	case move == reportMoveReturn && state != reportStateRework:
 		return refuse("the report on %s is %s, not in rework: return brings back a report in rework", id, state)
-	case move != reportMoveReturn && state == reportStateRework:
+	case move != reportMoveReturn && move != reportMoveFile && state == reportStateRework:
 		return refuse("the report on %s is in rework: %s waits until it is returned", id, move)
 	case decided != "":
 		return refuse("the report on %s was %s at %s: undo that move before making another",
@@ -266,7 +287,8 @@ func makeReportMove(t *ticket.Ticket, move string) error {
 		return refuse("%s is %s, not backlog: its status was edited since it was groomed, and a report moves only while its ticket is in backlog",
 			id, t.Status)
 	}
-	undo := reportUndo{Move: move, Status: t.Status, Before: reportFields(t)}
+	parent := reportParent(t)
+	undo := reportUndo{Move: move, Status: t.Status, Before: reportFields(t), Parent: &parent}
 	now := formatTime(time.Now())
 	switch move {
 	case reportMovePromote, reportMoveKeep, reportMoveClose:
@@ -282,8 +304,11 @@ func makeReportMove(t *ticket.Ticket, move string) error {
 	case reportMoveReturn:
 		t.Extra[reportStateField], t.Extra[reportGroomedAtField] = reportStateGroomed, now
 		delete(t.Extra, reportReworkAtField)
+	case reportMoveFile:
+		t.Parent = book
 	}
-	undo.Left, undo.After = t.Status, reportFields(t)
+	left := reportParent(t)
+	undo.Left, undo.After, undo.ParentLeft = t.Status, reportFields(t), &left
 	doc, err := json.Marshal(undo)
 	if err != nil {
 		return err
@@ -292,14 +317,15 @@ func makeReportMove(t *ticket.Ticket, move string) error {
 	return nil
 }
 
-// undoReportMove puts t's report and status back as the move it holds to undo
-// found them, and spends it. It is refused where the report holds none, the
-// report changed since, or the ticket no longer holds the status the move
-// left it in.
+// undoReportMove puts t's report, status and parent back as the move it holds
+// to undo found them, and spends it. It is refused where the report holds
+// none, the report changed since, or the ticket no longer holds the status
+// the move left it in.
 func undoReportMove(t *ticket.Ticket) error {
 	var undo reportUndo
 	raw := t.Extra[reportUndoField]
-	if raw == "" || json.Unmarshal([]byte(raw), &undo) != nil || !maps.Equal(undo.After, reportFields(t)) {
+	if raw == "" || json.Unmarshal([]byte(raw), &undo) != nil || !maps.Equal(undo.After, reportFields(t)) ||
+		undo.ParentLeft != nil && *undo.ParentLeft != reportParent(t) {
 		return &ledger.WeftRefusal{Code: "no_move_to_undo", Message: fmt.Sprintf(
 			"the report on %s holds no move to undo", t.ID)}
 	}
@@ -313,7 +339,16 @@ func undoReportMove(t *ticket.Ticket) error {
 	maps.Copy(t.Extra, undo.Before)
 	delete(t.Extra, reportUndoField)
 	t.Status = undo.Status
+	if undo.Parent != nil {
+		t.Parent = *undo.Parent
+	}
 	return nil
+}
+
+// reportParent is t's parent qualified, as a move records it, or "".
+func reportParent(t *ticket.Ticket) string {
+	ns, _ := ticket.ParseNamespacedID(t.ID)
+	return ticket.QualifyRef(ns, t.Parent)
 }
 
 // reportFields are the moved fields t carries.

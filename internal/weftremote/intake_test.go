@@ -475,6 +475,11 @@ func TestIntakeRefusesWhatTheContractDoesNot(t *testing.T) {
 		{"sent_at", "application/json", strings.Replace(reportNew, `15:40:12.000Z`, `15:40:12Z`, 1), 0, http.StatusBadRequest, "malformed"},
 		{"fail elsewhere", "application/json", strings.Replace(reportNew, `"fails": null`, `"fails": {"ticket": "shuttle/x-2c7d", "checks": [1]}`, 1), 0, http.StatusBadRequest, "malformed"},
 		{"checks twice", "application/json", strings.Replace(reportNew, `"fails": null`, `"fails": {"ticket": "weft/x-2c7d", "checks": [1, 1]}`, 1), 0, http.StatusBadRequest, "malformed"},
+		{"blank book", "application/json", reportInto(" "), 0, http.StatusBadRequest, "malformed"},
+		{"book of two lines", "application/json", reportInto(`weft/a\nweft/b`), 0, http.StatusBadRequest, "malformed"},
+		{"book not project/slug", "application/json", reportInto("reports-book-0001"), 0, http.StatusBadRequest, "malformed"},
+		{"null book", "application/json", strings.Replace(reportNew, `"fails": null`, `"fails": null, "book": null`, 1), 0, http.StatusBadRequest, "malformed"},
+		{"book not a string", "application/json", strings.Replace(reportNew, `"fails": null`, `"fails": null, "book": 1`, 1), 0, http.StatusBadRequest, "malformed"},
 		{"jpeg declared png", "application/json", strings.Replace(reportNew, reportPNG, jpeg, 1), 0, http.StatusUnsupportedMediaType, "unsupported_picture"},
 		{"heic", "application/json", strings.Replace(reportNew, `image/png`, `image/heic`, 1), 0, http.StatusUnsupportedMediaType, "unsupported_picture"},
 		{"declared too large", "application/json", reportNew, 40 << 20, http.StatusRequestEntityTooLarge, "report_too_large"},
@@ -679,6 +684,111 @@ func TestFailingReportForTicketNotInTesting(t *testing.T) {
 			}
 			if launched := h.groomed(); !slices.Equal(launched, []string{failID}) {
 				t.Fatalf("grooms launched for %v, want the new problem's", launched)
+			}
+		})
+	}
+}
+
+// reportBook is the epic of an open book in weft that a report is filed into.
+const reportBook = "weft/reports-book-0001"
+
+// reportInto is report-new.json sent into book.
+func reportInto(book string) string {
+	return strings.Replace(reportNew, `"fails": null`, `"fails": null, "book": "`+book+`"`, 1)
+}
+
+// epic files a ticket of kind in weft with no children, an open book's epic
+// where it is an epic carrying book_artifact.
+func (h *intakeHost) epic(id string, kind ticket.TicketType, extra map[string]string) {
+	h.t.Helper()
+	t := &ticket.Ticket{ID: id, Title: "Reports", Status: ticket.StatusBacklog, Type: kind, Priority: 2, Extra: extra}
+	if err := ticket.NewMultiStore(filepath.Join(h.central, "tickets")).Create(t); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// filed is the one bug a report was filed as, in weft.
+func (h *intakeHost) filed(id string) *ticket.Ticket {
+	h.t.Helper()
+	if !h.service.fileStoredReports() {
+		h.t.Fatalf("the report was left to retry: %s", h.logs.String())
+	}
+	r := h.stored(id)
+	for _, tk := range h.tickets("weft") {
+		if tk.ID == r.Ticket && tk.Type == ticket.TypeBug {
+			return tk
+		}
+	}
+	h.t.Fatalf("recorded ticket %q is not a bug in weft", r.Ticket)
+	return nil
+}
+
+// A report sent into a book is filed in fields.project as a bug whose parent
+// is the book's epic, once however often it is retried, and is groomed.
+func TestReportFiledIntoBookTakesEpicParent(t *testing.T) {
+	h := newIntakeHost(t)
+	h.epic(reportBook, ticket.TypeEpic, map[string]string{bookArtifactField: "art-0001"})
+	body := reportInto(reportBook)
+	expectAccepted(t, h.report(body), reportID)
+	got := h.filed(reportID)
+	if got.Parent != reportBook || got.Status != ticket.StatusBacklog || !strings.HasPrefix(got.ID, "weft/") || len(got.Notes) != 0 {
+		t.Fatalf("filed %s in %s under %q with notes %+v, want a bug in backlog under %s and no note",
+			got.ID, got.Status, got.Parent, got.Notes, reportBook)
+	}
+	if r := h.stored(reportID); string(r.Body) != body {
+		t.Fatalf("stored body = %q, want the report as sent", r.Body)
+	}
+	// The row serves the book, and the book shows the ticket as not yet placed.
+	row := h.send(http.MethodGet, "/v2/tickets/"+got.ID, "secret-token", "")
+	if report, _ := row.body["ticket"].(map[string]any)["report"].(map[string]any); row.code != http.StatusOK || report["book"] != reportBook {
+		t.Fatalf("GET %s = %d %s, want its report's book %s", got.ID, row.code, row.raw, reportBook)
+	}
+	book := h.send(http.MethodGet, "/v2/books/"+reportBook, "secret-token", "")
+	notPlaced := []any{map[string]any{"id": got.ID, "title": got.Title, "project": "weft", "status": "backlog"}}
+	if b, _ := book.body["book"].(map[string]any); book.code != http.StatusOK || !reflect.DeepEqual(b["not_placed"], notPlaced) {
+		t.Fatalf("GET the book = %d %s, want %s not yet placed", book.code, book.raw, got.ID)
+	}
+	h.service.fileStoredReports()
+	if n := len(h.tickets("weft")); n != 2 {
+		t.Fatalf("tickets in weft = %d, want the epic and one bug", n)
+	}
+	if launched := h.groomed(); !slices.Equal(launched, []string{reportID}) {
+		t.Fatalf("grooms launched for %v, want the report's", launched)
+	}
+}
+
+// A report with no book is filed with no parent.
+func TestReportWithNoBookFiledFlat(t *testing.T) {
+	h := newIntakeHost(t)
+	h.epic(reportBook, ticket.TypeEpic, map[string]string{bookArtifactField: "art-0001"})
+	expectAccepted(t, h.report(reportNew), reportID)
+	if got := h.filed(reportID); got.Parent != "" || len(got.Notes) != 0 {
+		t.Fatalf("filed %s under %q with notes %+v, want no parent and no note", got.ID, got.Parent, got.Notes)
+	}
+}
+
+// A report sent into an epic that is no open book's is filed with no parent,
+// noting why.
+func TestReportIntoNoOpenBookFiledFlat(t *testing.T) {
+	cases := []struct {
+		name, book, why string
+		kind            ticket.TicketType
+		extra           map[string]string
+	}{
+		{"no artifact", "weft/plain-epic-0003", "carries no " + bookArtifactField, ticket.TypeEpic, nil},
+		{"not an epic", "weft/a-bug-0002", "not an epic", ticket.TypeBug, map[string]string{bookArtifactField: "art-0002"}},
+		{"missing", "weft/no-such-epic-0004", "does not exist", "", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newIntakeHost(t)
+			if tc.kind != "" {
+				h.epic(tc.book, tc.kind, tc.extra)
+			}
+			expectAccepted(t, h.report(reportInto(tc.book)), reportID)
+			got := h.filed(reportID)
+			if got.Parent != "" || len(got.Notes) != 1 || !strings.Contains(got.Notes[0].Text, tc.book) || !strings.Contains(got.Notes[0].Text, tc.why) {
+				t.Fatalf("filed under %q with notes %+v, want no parent and one note naming %s and that %s", got.Parent, got.Notes, tc.book, tc.why)
 			}
 		})
 	}

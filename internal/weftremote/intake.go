@@ -79,6 +79,7 @@ type snagReport struct {
 		Project string `json:"project"`
 	} `json:"fields"`
 	Fails *reportFail `json:"fails"`
+	Book  string      `json:"book"`
 }
 
 // reportFail is a Fail (§2.4): the ticket in testing the report fails, and the
@@ -253,7 +254,13 @@ type reportPicture struct{ declared, data string }
 // the picture for §3.3 step 6.
 func checkReport(top map[string]json.RawMessage) (reportPicture, string) {
 	var picture reportPicture
-	if problem := reportKeys(top, "", "contract_version", "id", "sent_at", "words", "picture", "fields", "fails"); problem != "" {
+	keys := []string{"contract_version", "id", "sent_at", "words", "picture", "fields", "fails"}
+	// book is left out when the report goes into no book, so it is never
+	// missing.
+	if _, ok := top["book"]; ok {
+		keys = append(keys, "book")
+	}
+	if problem := reportKeys(top, "", keys...); problem != "" {
 		return picture, problem
 	}
 	if _, problem := reportLine(top["id"], "id", false); problem != "" {
@@ -286,7 +293,22 @@ func checkReport(top map[string]json.RawMessage) (reportPicture, string) {
 	if problem != "" {
 		return picture, problem
 	}
-	return picture, checkFails(top["fails"], project)
+	if problem := checkFails(top["fails"], project); problem != "" {
+		return picture, problem
+	}
+	return picture, checkBook(top["book"])
+}
+
+// checkBook is §2.1 for book, nil where it is left out.
+func checkBook(raw json.RawMessage) string {
+	if raw == nil {
+		return ""
+	}
+	book, problem := reportLine(raw, "book", false)
+	if problem == "" && !failsTicket.MatchString(book) {
+		problem = "book is not <project>/<slug>"
+	}
+	return problem
 }
 
 // checkFields is §2.2 for fields, and fields.project once admitted.
@@ -559,11 +581,14 @@ func (s *Service) hostReport(stored *ledger.SnagReport, report snagReport) (*tic
 
 // fileReport files a new problem as one bug in backlog in the project the
 // report names, its hosted picture attached as before, and is the ticket's id
-// or why it is not filed. A non-empty why is noted on the bug: a note, unlike
-// the description, outlasts the groom. The bug is created through tk's
-// discovery keyed on the report's id, with everything its digest covers
-// derived from the report, so a retry, or a pass after a crash that lost the
-// record, answers with the ticket already filed and adds no second note.
+// or why it is not filed. A report sent into a book is filed as a ticket of
+// the book's epic; one naming an epic that is no open book's is filed with no
+// parent. A non-empty why, and why a book was not taken, is noted on the bug:
+// a note, unlike the description, outlasts the groom. The bug is created
+// through tk's discovery keyed on the report's id, with everything its digest
+// covers derived from the report, so a retry, or a pass after a crash that
+// lost the record, answers with the ticket already filed and adds no second
+// note.
 func (s *Service) fileReport(store *ticket.MultiStore, stored *ledger.SnagReport, report snagReport, why string) (string, string) {
 	title := reportTitle(report.Words)
 	now := time.Now().UTC()
@@ -575,6 +600,27 @@ func (s *Service) fileReport(store *ticket.MultiStore, stored *ledger.SnagReport
 	}
 	if why != "" {
 		t.Notes = []ticket.Note{{Timestamp: now, Text: why}}
+	}
+	if book := report.Book; book != "" {
+		snap, err := store.Snapshot()
+		if err != nil {
+			return "", "tk's store could not be read: " + err.Error()
+		}
+		epic, ok := snap.Get(book)
+		unplaced := ""
+		switch {
+		case ok && bookIssue(epic) == "":
+			t.Parent = book
+		case !ok && !snap.Complete:
+			return "", "tk's store is not completely read, so " + book + " cannot be shown not to exist"
+		case !ok:
+			unplaced = fmt.Sprintf("Sent into the book of %s, which does not exist, so it is filed with no book.", book)
+		default:
+			unplaced = fmt.Sprintf("Sent into the book of %s, which is not an open book because %s, so it is filed with no book.", book, bookIssue(epic))
+		}
+		if unplaced != "" {
+			t.Notes = append(t.Notes, ticket.Note{Timestamp: now, Text: unplaced})
+		}
 	}
 	if err := ticket.SetAttachment(t, ticket.Attachment{ID: stored.ImageID, Role: ticket.AttachmentBefore, Link: stored.ImageURL}); err != nil {
 		return "", "the hosted picture cannot be attached: " + err.Error()

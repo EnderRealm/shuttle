@@ -137,15 +137,32 @@ func reportBody(action string, updated any) string {
 	return string(doc)
 }
 
+// fileBody is a file into book, nil for none.
+func fileBody(book, updated any) string {
+	doc, _ := json.Marshal(map[string]any{"contract_version": ServiceVersion, "action": "file", "book": book, "read_updated": updated})
+	return string(doc)
+}
+
 // move makes action on id's report from the ticket as the host serves it now,
 // holds the answer to the response fixtures' shape and to the GET and the
 // listing after it, and is the ticket it answers.
 func (s *studio) move(id, action, key string) map[string]any {
+	s.t.Helper()
+	return s.moveWith(id, action, key, reportBody(action, s.row(id)["updated"]))
+}
+
+// file files id's report into book, nil for none, as move makes a move.
+func (s *studio) file(id string, book any, key string) map[string]any {
+	s.t.Helper()
+	return s.moveWith(id, "file", key, fileBody(book, s.row(id)["updated"]))
+}
+
+func (s *studio) moveWith(id, action, key, body string) map[string]any {
 	t := s.t
 	t.Helper()
-	r := s.moveReport(id, key, reportBody(action, s.row(id)["updated"]))
+	r := s.moveReport(id, key, body)
 	var fixtures []string
-	for _, move := range []string{"rework", "return", "close", "undo", "promote", "keep"} {
+	for _, move := range []string{"rework", "return", "close", "undo", "promote", "keep", "file"} {
 		fixtures = append(fixtures, "ticket-report-response-"+move+".json")
 	}
 	r.expect(t, http.StatusOK, append(fixtures, "ticket.json")...)
@@ -348,6 +365,7 @@ func TestReportMoveRefusals(t *testing.T) {
 			s.writeReport(rt, read)
 		}
 	}
+	s.openBook(reportBook)
 	s.sync()
 
 	withBook := func(action string) string {
@@ -393,9 +411,17 @@ func TestReportMoveRefusals(t *testing.T) {
 	}{
 		{"unknown action", groomedReport, reportBody("archive", read), 400, "malformed", "error-ticket-report-unknown-action.json", ""},
 		{"book on a move", keptReport, withBook("keep"), 400, "malformed", "error-ticket-report-book-on-move.json", ""},
-		// file is the books epic's move: not one this host takes yet.
-		{"file", keptReport, withBook("file"), 400, "malformed", "",
-			"action 'file' is not one of promote, keep, rework, return, close, undo"},
+		{"null book on a move", keptReport, strings.Replace(withBook("keep"), `"ticket/testing-landed-ticket-616c"`, "null", 1), 400, "malformed", "",
+			"a keep names no book: only file carries one"},
+		{"file with no book", keptReport, reportBody("file", read), 400, "malformed", "error-ticket-report-file-no-book.json", ""},
+		{"file of a book not an id", keptReport, fileBody(1, read), 400, "malformed", "", "a file's book is not <project>/<slug> or null"},
+		{"book not found", keptReport, fileBody("weft/example-done-epic-4b1a", ""), 404, "book_not_found", "error-ticket-report-book-not-found.json", ""},
+		{"book not found before admission", groomingReport, fileBody("weft/example-done-epic-4b1a", ""), 404, "book_not_found",
+			"error-ticket-report-book-not-found.json", ""},
+		{"stale file", groomedReport, fileBody(reportBook, stale), 409, "revision_conflict", "error-ticket-report-stale.json", ""},
+		{"file while grooming", groomingReport, fileBody(reportBook, ""), 409, "move_not_admitted", "",
+			"the report on " + groomingReport + " is being groomed: file waits until it is groomed"},
+		{"file once decided", promotedReport, fileBody(reportBook, ""), 409, "move_not_admitted", "error-ticket-report-decided.json", ""},
 		{"no read", groomedReport, reportBody("promote", nil), 400, "malformed", "", "read_updated is null"},
 		{"body before ticket", "weft/example-gone-0c1d", reportBody("archive", read), 400, "malformed",
 			"error-ticket-report-unknown-action.json", ""},
@@ -537,5 +563,78 @@ func TestReportMoveAnnouncedAndUndone(t *testing.T) {
 		if message != "the report on "+c.id+" holds no move to undo" {
 			t.Errorf("a second undo of %s: %q", c.action, message)
 		}
+	}
+}
+
+// otherBook is a second open book's epic in weft, beside reportBook.
+const otherBook = "weft/triage-book-0002"
+
+// openBook writes id into weft as an open book's epic.
+func (s *studio) openBook(id string) {
+	s.t.Helper()
+	writeTicketIn(s.t, s.central, "weft", &ticket.Ticket{
+		ID: bare(id), Title: "Book " + bare(id), Status: ticket.StatusOpen, Type: ticket.TypeEpic, Priority: 2,
+		Created: time.Now(), Updated: time.Now(), Extra: map[string]string{bookArtifactField: "art-" + bare(id)},
+	})
+}
+
+// A groomed report filed into a book becomes a ticket of its epic, filed into
+// another moves there, and filed into none has no parent, each deciding
+// nothing; an undo puts the parent back, a parent changed since spends it,
+// and the report is promoted after.
+func TestReportBookChangedBeforePromote(t *testing.T) {
+	s := newReportStudio(t)
+	s.openBook(reportBook)
+	s.openBook(otherBook)
+	s.sync()
+	before := s.row(groomedReport)
+	if before["parent"] != nil || before["report"].(map[string]any)["book"] != nil {
+		t.Fatalf("before any file: %v", before)
+	}
+	filed := func(book any, key string) {
+		t.Helper()
+		got := s.file(groomedReport, book, key)
+		want, _ := book.(string)
+		if got["status"] != "backlog" || got["parent"] != book || got["report"].(map[string]any)["book"] != book ||
+			!sameReport(before, got, "book") || !toReview(s.row(groomedReport)) {
+			t.Fatalf("filed into %v = status %v, parent %v, report %v", book, got["status"], got["parent"], got["report"])
+		}
+		if stored := s.stored(groomedReport); stored.Parent != want || stored.Status != ticket.StatusBacklog {
+			t.Fatalf("filed into %v, tk reads parent %q in %s", book, stored.Parent, stored.Status)
+		}
+	}
+	filed(reportBook, "file-into")
+	filed(otherBook, "file-other")
+	filed(nil, "file-none")
+
+	// A file undone puts the parent back.
+	filed(reportBook, "file-again")
+	filed(otherBook, "file-moved")
+	undone := s.move(groomedReport, "undo", "undo-file")
+	if undone["parent"] != reportBook || undone["report"].(map[string]any)["book"] != reportBook || !toReview(s.row(groomedReport)) {
+		t.Fatalf("undo of a file = parent %v, report %v", undone["parent"], undone["report"])
+	}
+
+	// A parent another writer changed since spends the file's undo.
+	filed(otherBook, "file-before-edit")
+	stored := s.stored(groomedReport)
+	stored.Parent = reportBook
+	if err := s.tk().Update(stored); err != nil {
+		t.Fatal(err)
+	}
+	message := s.moveReport(groomedReport, "undo-after-edit", reportBody("undo", s.row(groomedReport)["updated"])).
+		refused(t, http.StatusConflict, "no_move_to_undo")
+	if message != "the report on "+groomedReport+" holds no move to undo" {
+		t.Errorf("undo after the parent changed: %q", message)
+	}
+
+	// A report in rework is filed too.
+	if got := s.file(reworkReport, reportBook, "file-rework"); got["parent"] != reportBook || got["report"].(map[string]any)["state"] != "rework" {
+		t.Errorf("filed in rework = parent %v, report %v", got["parent"], got["report"])
+	}
+
+	promoted := s.move(groomedReport, "promote", "promote")
+	if promoted["status"] != "ready" || promoted["parent"] != reportBook || promoted["report"].(map[string]any)["decided"] == nil {
+		t.Fatalf("promoted after filing = status %v, parent %v, report %v", promoted["status"], promoted["parent"], promoted["report"])
 	}
 }
