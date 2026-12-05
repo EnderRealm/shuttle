@@ -278,6 +278,21 @@ func hasReceipt(t *ticket.Ticket, id string) (ticket.ActionReceipt, bool) {
 	return ticket.ActionReceipt{}, false
 }
 
+// observerFinding is the receipt of the observer's opening of the ticket as
+// a finding, keyed by the finding's entry id, where it was opened as one and
+// came from no report: a ticket is one or the other (§5.9).
+func observerFinding(t *ticket.Ticket) (ticket.ActionReceipt, bool) {
+	if t.Extra[reportField] != "" {
+		return ticket.ActionReceipt{}, false
+	}
+	for _, r := range t.Actions {
+		if r.Kind == ticket.ReceiptDiscover {
+			return r, true
+		}
+	}
+	return ticket.ActionReceipt{}, false
+}
+
 // stepKind is how the ticket is worked (§5.9): a coding ticket is code; a
 // generic one is an event while it is parked on waiting_on, or once the
 // observer finished it, and by hand otherwise.
@@ -327,7 +342,7 @@ func stepState(t *ticket.Ticket, kind string, run *ledger.WeftRun, onFrontier, w
 	}
 	// The observer's reopen leaves the ticket open, and a person's decision
 	// moves it out of open.
-	if _, reopened := hasReceipt(t, observer.ReopenActionID); reopened && t.Status == ticket.StatusOpen {
+	if _, reopened := hasReceipt(t, observer.ReopenActionID); reopened && t.Status == ticket.StatusOpen && t.Extra[reopenDecidedField] == "" {
 		return stepReopened
 	}
 	switch {
@@ -404,13 +419,14 @@ func finishedBy(x *bookStep) any {
 }
 
 // inboxSince is when the ticket started waiting on a person, and whether the
-// Inbox holds it: a finding the observer opened waits, as a report does,
-// while it is in backlog, from its opening; any other ticket while its state
-// waits on a person, from when it entered that state.
+// Inbox holds it: a finding the observer opened waits on the terms a report
+// does (§5.8), groomed, undecided and in backlog, from when it last became
+// groomed, its opening or a return; any other ticket while its state waits on
+// a person, from when it entered that state.
 func inboxSince(x *bookStep) (string, bool) {
-	if i := slices.IndexFunc(x.t.Actions, func(r ticket.ActionReceipt) bool { return r.Kind == ticket.ReceiptDiscover }); i >= 0 &&
-		x.t.Status == ticket.StatusBacklog {
-		return receiptTime(x.t.Actions[i], x.t.Created), true
+	if r, ok := observerFinding(x.t); ok && x.t.Status == ticket.StatusBacklog &&
+		x.t.Extra[reportStateField] != reportStateRework && x.t.Extra[reportDecidedField] == "" {
+		return cmp.Or(x.t.Extra[reportGroomedAtField], receiptTime(r, x.t.Created)), true
 	}
 	return x.since, slices.Contains(inboxStates, x.state)
 }

@@ -1,6 +1,7 @@
 package weftremote
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -131,14 +132,24 @@ func (s *Service) reportRecord(id string) (*reportRecord, error) {
 }
 
 // reportRow is the report t came from (§5.8), nil where it came from none
-// this host stores. Its book is its parent where that is an open book's epic.
+// this host stores.
 func (c *catalog) reportRow(t *ticket.Ticket) any {
 	id := t.Extra[reportField]
 	r := c.reports[id]
 	if id == "" || r == nil {
 		return nil
 	}
-	var groomedAt, reworkAt, decided, book any
+	groomedAt, reworkAt, decided, book := c.reportMoves(t)
+	return map[string]any{
+		"id": id, "state": t.Extra[reportStateField], "words": r.Words, "fields": r.Fields, "sent_at": r.SentAt,
+		"groomed_at": groomedAt, "rework_at": reworkAt, "decided": decided, "book": book,
+	}
+}
+
+// reportMoves are the fields a report's or a finding's moves write, as a row
+// serves them (§5.8, §5.9), each nil where t carries none. Its book is its
+// parent where that is an open book's epic.
+func (c *catalog) reportMoves(t *ticket.Ticket) (groomedAt, reworkAt, decided, book any) {
 	if at := t.Extra[reportGroomedAtField]; at != "" {
 		groomedAt = at
 	}
@@ -155,14 +166,12 @@ func (c *catalog) reportRow(t *ticket.Ticket) any {
 			book = parent
 		}
 	}
-	return map[string]any{
-		"id": id, "state": t.Extra[reportStateField], "words": r.Words, "fields": r.Fields, "sent_at": r.SentAt,
-		"groomed_at": groomedAt, "rework_at": reworkAt, "decided": decided, "book": book,
-	}
+	return groomedAt, reworkAt, decided, book
 }
 
 // handleTicketReport is a person's move on the report a ticket came from
-// (§5.8), written through pkg/ticket: the report's fields and, where the move
+// (§5.8), or on the finding an observer opened it as (§5.9), written through
+// pkg/ticket: the report's fields and, where the move
 // changes it, the ticket's status, and nothing else. Its refusals come in the
 // contract's order, and each writes nothing.
 func (s *Service) handleTicketReport(w http.ResponseWriter, r *http.Request, project, slug string) {
@@ -197,9 +206,12 @@ func (s *Service) moveReport(tx *ledger.WeftTx, c *catalog, id string, read time
 	if err != nil {
 		return err
 	}
-	if c.reports[t.Extra[reportField]] == nil {
+	if _, opened := observerFinding(t); c.reports[t.Extra[reportField]] == nil && !opened {
 		return &ledger.WeftRefusal{Code: "not_a_report", Message: fmt.Sprintf(
 			"%s did not come from a report: edit its status instead", id)}
+	}
+	if t.Extra == nil {
+		t.Extra = map[string]string{}
 	}
 	if err := tx.EditGuard(id, reportVerb); err != nil {
 		return err
@@ -234,7 +246,9 @@ func (s *Service) moveReport(tx *ledger.WeftTx, c *catalog, id string, read time
 // makeReportMove is a move but undo on t, refused where the report or the
 // ticket's status does not admit it, and recorded as the move to undo.
 func makeReportMove(t *ticket.Ticket, move string) error {
-	id, state := t.ID, t.Extra[reportStateField]
+	// A finding carries no state until a move writes one: it is groomed from
+	// its opening (§5.9).
+	id, state := t.ID, cmp.Or(t.Extra[reportStateField], reportStateGroomed)
 	refuse := func(format string, args ...any) error {
 		return &ledger.WeftRefusal{Code: "move_not_admitted", Message: fmt.Sprintf(format, args...)}
 	}

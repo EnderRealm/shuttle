@@ -313,14 +313,7 @@ func entryView(m *observer.Memory, e *observer.Entry) map[string]any {
 			status = c.Receipt.Outcome
 		}
 		if status == observer.ReceiptApplied {
-			reference = c.Receipt.Reference
-			// An applied ticket-open's reference names the ticket it opened,
-			// as <ticket>@<receipt time>.
-			if ticket == "" {
-				if i := strings.LastIndex(c.Receipt.Reference, "@"); i > 0 {
-					ticket = c.Receipt.Reference[:i]
-				}
-			}
+			reference, ticket = c.Receipt.Reference, appliedTicket(c)
 		}
 		actions = append(actions, map[string]any{
 			"id": c.Action.ID, "kind": c.Action.Kind, "ticket": optionalString(ticket), "status": status,

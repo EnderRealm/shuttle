@@ -250,6 +250,17 @@ those fields spends it. With `report_intake` set, `GET /v2/report-token` hands a
 client the token for its sender, with `http://<weft.listen>` as the intake's origin;
 unset, `report_token` is declared not served.
 
+Every ticket row also carries what an observer put on it for a person to decide
+(weft-service/v2 §5.9): a ticket it reopened, with its notebook entry, the reopen action
+and the absent reading's facts and interpretation; or a ticket it opened as a finding,
+with the reading that carried the finding. Both are joined from the notebooks the watch
+of tk last read, and a ticket whose entry no held notebook records carries none. A
+finding takes a report's moves on a report's fields, groomed from its opening. A
+person's decision on a reopen — leave it done, send it to Ready, and undo of the last —
+is written to the ticket through tk: its status, and `reopen-decided` and
+`reopen-decided-at`, which an undo clears while the ticket holds the status the move
+left.
+
 `release_root` (optional) is the directory weft's Studio builder writes its release
 to. When set, the service serves its regular files read-only at
 `/releases/weft/<file>` (e.g. `manifest.json`), behind the same bearer token as

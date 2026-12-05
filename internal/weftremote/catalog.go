@@ -76,6 +76,9 @@ type catalog struct {
 	// reports are the stored reports the read's tickets came from, by the
 	// report's id, where they were read; nil where none were.
 	reports map[string]*reportRecord
+	// held is every entry of the notebooks Shuttle holds, as the watch of tk
+	// last read them.
+	held []*heldEntry
 }
 
 // openBook is a book as recorded (§5.9, §6.4): its page and its frontier's
@@ -120,7 +123,8 @@ func (s *Service) readCatalog() (*catalog, error) {
 		byNamespace[ns] = append(byNamespace[ns], t)
 	}
 	homes := homeDirectories()
-	c := &catalog{store: store, snap: snap, byName: map[string]*catalogProject{}, trials: trialStores{}, readAt: time.Now()}
+	c := &catalog{store: store, snap: snap, byName: map[string]*catalogProject{}, trials: trialStores{}, readAt: time.Now(),
+		held: s.notebooks.read()}
 	for _, name := range cfg.Names() {
 		if !v2ProjectID.MatchString(name) {
 			c.leftOut = append(c.leftOut, name)
@@ -684,7 +688,7 @@ func (v *catalogView) ticketRow(p *catalogProject, t *ticket.Ticket) map[string]
 		"question": question, "eligibility": map[string]any{"state": state, "reasons": reasons},
 		"run": runRef, "entry": entryRef, "criteria_count": criteriaCount(t),
 		"last_test": lastTest(t), "attachments": attachments(t),
-		"workflow_kind": string(kind), "how": how, "commands": commands, "machine": machine, "observer": nil,
+		"workflow_kind": string(kind), "how": how, "commands": commands, "machine": machine, "observer": v.observerRow(t),
 		"report": v.reportRow(t),
 	}
 }

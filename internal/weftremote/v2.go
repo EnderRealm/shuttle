@@ -196,6 +196,9 @@ func (s *Service) serveV2(w http.ResponseWriter, r *http.Request, path string) {
 	case r.Method == http.MethodPost && ticketMark.MatchString(path):
 		m := ticketMark.FindStringSubmatch(path)
 		s.handleTicketMark(w, r, m[1], m[2])
+	case r.Method == http.MethodPost && ticketReopen.MatchString(path):
+		m := ticketReopen.FindStringSubmatch(path)
+		s.handleTicketReopen(w, r, m[1], m[2])
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/v2/tickets/"):
 		s.handleCatalogTicket(w, strings.TrimPrefix(path, "/v2/tickets/"))
 	case r.Method == http.MethodGet && path == "/v2/books":

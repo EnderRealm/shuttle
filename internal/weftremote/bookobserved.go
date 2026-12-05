@@ -1,6 +1,7 @@
 package weftremote
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/EnderRealm/ticket/v8/pkg/ticket"
 
 	"shuttle/internal/agentdef"
 	"shuttle/internal/ledger"
@@ -30,11 +33,13 @@ type bookNotebooks struct {
 	revisions map[observer.Identity]int64
 }
 
-// heldEntry is a held notebook's entry and when the observer holding it next
-// looks: the zero time where no agent schedules it.
+// heldEntry is a held notebook's entry, every action claimed against it with
+// its receipt, and when the observer holding it next looks: the zero time
+// where no agent schedules it.
 type heldEntry struct {
 	*observer.Entry
-	next time.Time
+	actions []observer.ClaimedAction
+	next    time.Time
 }
 
 func newBookNotebooks() *bookNotebooks {
@@ -89,7 +94,7 @@ func (s *Service) readNotebooks(now time.Time) {
 		}
 		next := s.nextLook(name, now)
 		for _, e := range notebookList(m, held.Identity) {
-			entries = append(entries, &heldEntry{Entry: e, next: next})
+			entries = append(entries, &heldEntry{Entry: e, actions: m.Actions(e.ID), next: next})
 		}
 		revisions[held.Identity] = m.Revision()
 	}
@@ -322,4 +327,89 @@ func bookObserved(epic string, steps []*bookStep, criteria []string, entries []*
 		reading = map[string]any{"text": newest.Interpretation, "at": formatTime(newestAt)}
 	}
 	return stepEntry, observed, exitCriteria, reading
+}
+
+// appliedTicket is the ticket an applied action wrote: the one it names, or
+// for a ticket-open the one its reference names, as <ticket>@<receipt time>.
+func appliedTicket(c observer.ClaimedAction) string {
+	if c.Action.Ticket != "" {
+		return c.Action.Ticket
+	}
+	if i := strings.LastIndex(c.Receipt.Reference, "@"); i > 0 {
+		return c.Receipt.Reference[:i]
+	}
+	return ""
+}
+
+// observerAction is the held entry, and its action of the kind applied to the
+// ticket id, that the notebooks Shuttle holds record; entry narrows it to that
+// entry where it is not "". Both are nil where none does.
+func observerAction(entries []*heldEntry, kind, id, entry string) (*heldEntry, *observer.ClaimedAction) {
+	for _, e := range entries {
+		if entry != "" && e.ID != entry {
+			continue
+		}
+		for i, c := range e.actions {
+			if c.Action.Kind == kind && c.Receipt != nil && c.Receipt.Status == observer.ReceiptSettled &&
+				c.Receipt.Outcome == observer.ReceiptApplied && appliedTicket(c) == id {
+				return e, &e.actions[i]
+			}
+		}
+	}
+	return nil, nil
+}
+
+// observerRow is what an observer's action put on t for a person to decide
+// (§5.9): its reopen, or its opening of t as a finding, each with the
+// observation that authorized it — the newest absence the observer read, or
+// the reading that carried the finding. It is nil for any other ticket, and
+// for one whose entry, action or observation no notebook Shuttle holds
+// records: the evidence is never served empty.
+func (c *catalog) observerRow(t *ticket.Ticket) any {
+	if r, ok := hasReceipt(t, observer.ReopenActionID); ok {
+		e, action := observerAction(c.held, observer.ActionTicketReopen, t.ID, "")
+		if e == nil {
+			return nil
+		}
+		var absence *observer.Assessment
+		for _, a := range e.Observations {
+			if a.Kind() == observer.ObservationAssessment && a.Outcome == observer.OutcomeEffectAbsent {
+				absence = a
+			}
+		}
+		if absence == nil || len(observationFacts(absence)) == 0 {
+			return nil
+		}
+		var decided any
+		if move := t.Extra[reopenDecidedField]; move != "" {
+			decided = map[string]any{"move": move, "at": t.Extra[reopenDecidedAtField]}
+		}
+		return map[string]any{
+			"kind": "reopened", "entry": e.ID, "action": action.Action.ID, "at": receiptTime(r, t.Updated),
+			"facts": observationFacts(absence), "reading": absence.Interpretation, "decided": decided,
+		}
+	}
+	r, ok := observerFinding(t)
+	if !ok {
+		return nil
+	}
+	e, action := observerAction(c.held, observer.ActionTicketOpen, t.ID, r.ID)
+	if e == nil {
+		return nil
+	}
+	i := slices.IndexFunc(e.Observations, func(a *observer.Assessment) bool { return a.Finding != nil })
+	if i < 0 || len(observationFacts(e.Observations[i])) == 0 {
+		return nil
+	}
+	opened := receiptTime(r, t.Created)
+	groomedAt, reworkAt, decided, book := c.reportMoves(t)
+	if groomedAt == nil {
+		groomedAt = opened
+	}
+	return map[string]any{
+		"kind": "finding", "entry": e.ID, "action": action.Action.ID, "at": opened,
+		"facts": observationFacts(e.Observations[i]), "reading": e.Observations[i].Interpretation,
+		"state": cmp.Or(t.Extra[reportStateField], reportStateGroomed), "groomed_at": groomedAt, "rework_at": reworkAt,
+		"decided": decided, "book": book,
+	}
 }
