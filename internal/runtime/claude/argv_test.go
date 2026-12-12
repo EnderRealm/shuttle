@@ -18,7 +18,7 @@ func goldenOptions() Options {
 		MaxBudgetUSD:   1.50,
 		Tools:          []string{"Read", "Glob", "Grep", "Write"},
 		TimeoutSeconds: 900,
-		APIKey:         "sk-ant-test",
+		Credential:     "sk-ant-test",
 		Prompt:         "summarise the day",
 		PATH:           "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
 		HomeDir:        "/Users/steve",
@@ -80,16 +80,53 @@ func TestArgvBudgetFormat(t *testing.T) {
 	}
 }
 
-// A manifest may legally carry subscription auth (§4.1); emitting the api_key
-// argv for it would run the wrong flag set silently.
-func TestArgvRefusesSubscriptionAuth(t *testing.T) {
+// An auth with no credential variable would launch with no credential at all.
+func TestArgvRefusesUnknownAuth(t *testing.T) {
 	o := goldenOptions()
-	o.Auth = "subscription"
-	if _, err := Argv(o); err == nil || !strings.Contains(err.Error(), "subscription") {
-		t.Fatalf("err = %v, want one naming subscription auth", err)
+	o.Auth = "oauth"
+	if _, err := Argv(o); err == nil || !strings.Contains(err.Error(), "oauth") {
+		t.Fatalf("err = %v, want one naming the auth", err)
 	}
 	if _, err := Environ(o); err == nil {
-		t.Fatal("Environ built an api_key environment for subscription auth")
+		t.Fatal("Environ built an environment for an unknown auth")
+	}
+}
+
+// Subscription is api_key's isolation with the other credential: the same argv
+// and settings document, and an environment that differs only in the variable
+// the credential rides in.
+func TestSubscriptionDiffersOnlyInTheCredentialVariable(t *testing.T) {
+	apiKey := goldenOptions()
+	subscription := goldenOptions()
+	subscription.Auth = AuthSubscription
+	subscription.Credential = "sk-ant-oat01-test"
+
+	wantArgv, _ := Argv(apiKey)
+	gotArgv, err := Argv(subscription)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gotArgv, wantArgv) {
+		t.Errorf("subscription argv =\n%q\nwant api_key's\n%q", gotArgv, wantArgv)
+	}
+	wantSettings, _ := SettingsJSON(apiKey)
+	gotSettings, err := SettingsJSON(subscription)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotSettings) != string(wantSettings) {
+		t.Errorf("subscription settings =\n%s\nwant api_key's\n%s", gotSettings, wantSettings)
+	}
+
+	wantEnv, _ := Environ(apiKey)
+	i := slices.Index(wantEnv, "ANTHROPIC_API_KEY=sk-ant-test")
+	wantEnv[i] = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test"
+	gotEnv, err := Environ(subscription)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gotEnv, wantEnv) {
+		t.Errorf("subscription environment =\n%q\nwant\n%q", gotEnv, wantEnv)
 	}
 }
 
@@ -139,9 +176,9 @@ func TestArgvRefusesUnusableValues(t *testing.T) {
 		{name: "max turns", edit: func(o *Options) { o.MaxTurns = 0 }},
 		// Below a cent the two-decimal rendering would cap the run at $0.00.
 		{name: "budget", edit: func(o *Options) { o.MaxBudgetUSD = 0.004 }},
-		// The environment is built, not inherited: an empty key would launch
+		// The environment is built, not inherited: an empty credential would launch
 		// and fail as the same §7.6 auth class a revoked one produces.
-		{name: "api key", edit: func(o *Options) { o.APIKey = "" }},
+		{name: "credential", edit: func(o *Options) { o.Credential = "" }},
 		{name: "path", edit: func(o *Options) { o.PATH = "" }},
 		{name: "home dir", edit: func(o *Options) { o.HomeDir = "" }},
 		{name: "timezone", edit: func(o *Options) { o.Timezone = "" }},

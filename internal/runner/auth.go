@@ -36,7 +36,10 @@ func (t *AuthTick) Check(ctx context.Context, p Preflight, def *agentdef.Definit
 	names = append(names, "auth")
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	key := p.Config.Paths.ClaudeBin + "\x00" + p.Config.Anthropic.KeychainItem
+	// Keyed on the credential the probe reads, so an api_key agent and a
+	// subscription agent in one tick each probe their own.
+	_, item := credential(p.Config, def.Manifest.Runtime.Auth)
+	key := p.Config.Paths.ClaudeBin + "\x00" + def.Manifest.Runtime.Auth + "\x00" + item
 	if result, ok := t.results[key]; ok {
 		return names, result.err
 	}
@@ -56,7 +59,8 @@ func (p Preflight) auth(ctx context.Context, def *agentdef.Definition, runDir st
 	fail := func(class string, err error) (bool, error) {
 		return false, &CheckError{Name: "auth", Class: class, Err: err}
 	}
-	key, err := p.key(p.Config.Anthropic.KeychainItem)
+	_, item := credential(p.Config, def.Manifest.Runtime.Auth)
+	secret, err := p.key(item)
 	if err != nil {
 		return fail(failure.Preflight, err)
 	}
@@ -86,8 +90,8 @@ func (p Preflight) auth(ctx context.Context, def *agentdef.Definition, runDir st
 	defer stderr.Close()
 	o, err := claude.Run(ctx, claude.Options{
 		Bin: p.Config.Paths.ClaudeBin, Launcher: launcher, RunDir: dir,
-		Auth: claude.AuthAPIKey, Model: "haiku", MaxTurns: 1, MaxBudgetUSD: 0.05,
-		Tools: []string{"Read"}, TimeoutSeconds: 60, APIKey: key, Prompt: "ping",
+		Auth: def.Manifest.Runtime.Auth, Model: "haiku", MaxTurns: 1, MaxBudgetUSD: 0.05,
+		Tools: []string{"Read"}, TimeoutSeconds: 60, Credential: secret, Prompt: "ping",
 		PATH: p.PATH, HomeDir: p.HomeDir, Timezone: "UTC",
 	}, transcript, stderr)
 	if err != nil {

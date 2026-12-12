@@ -67,16 +67,13 @@ func (p Preflight) Check(ctx context.Context, def *agentdef.Definition, runDir s
 		if def.Manifest.Runtime.Kind != "claude" {
 			return fmt.Errorf("unsupported kind %q", def.Manifest.Runtime.Kind)
 		}
-		if def.Manifest.Runtime.Auth != claude.AuthAPIKey {
-			return fmt.Errorf("unsupported auth %q", def.Manifest.Runtime.Auth)
-		}
 		r := def.Manifest.Runtime
 		if r.TimeoutSeconds <= 0 {
 			return fmt.Errorf("timeout_seconds must be positive")
 		}
 		_, err := claude.Argv(claude.Options{Bin: p.Config.Paths.ClaudeBin, RunDir: runDir,
 			Auth: r.Auth, Model: r.Model, MaxTurns: r.MaxTurns, MaxBudgetUSD: r.MaxBudgetUSD,
-			Tools: r.Tools, APIKey: "preflight", PATH: p.PATH, HomeDir: p.HomeDir, Timezone: "UTC"})
+			Tools: r.Tools, Credential: "preflight", PATH: p.PATH, HomeDir: p.HomeDir, Timezone: "UTC"})
 		return err
 	}); err != nil {
 		return names, err
@@ -130,8 +127,9 @@ func (p Preflight) Check(ctx context.Context, def *agentdef.Definition, runDir s
 			return names, err
 		}
 	}
-	if err := check("anthropic.keychain_item", func() error {
-		_, err := p.key(p.Config.Anthropic.KeychainItem)
+	credentialName, credentialItem := credential(p.Config, def.Manifest.Runtime.Auth)
+	if err := check(credentialName, func() error {
+		_, err := p.key(credentialItem)
 		return err
 	}); err != nil {
 		return names, err
@@ -275,6 +273,16 @@ func validateObserverDeniedReads(cfg *config.Config, runDir string) error {
 		}
 	}
 	return nil
+}
+
+// credential is the Keychain item runtime.auth reads, with the config key that
+// names it: the metered API key, or the subscription token weft's hosted runs
+// already use. The runtime check has refused any other auth by then.
+func credential(cfg *config.Config, auth string) (name, item string) {
+	if auth == claude.AuthSubscription {
+		return "weft.oauth_keychain_item", cfg.WeftOAuthKeychainItem()
+	}
+	return "anthropic.keychain_item", cfg.Anthropic.KeychainItem
 }
 
 func (p Preflight) key(item string) (string, error) {

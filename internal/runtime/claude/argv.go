@@ -9,10 +9,21 @@ import (
 	"strings"
 )
 
-// AuthAPIKey is the only runtime.auth phase 1 implements (§7.4). subscription
-// needs a different flag set entirely, so it is refused rather than run as if
-// it were this one.
-const AuthAPIKey = "api_key"
+// The runtime.auth values a launch speaks (§7.4). Both run the same argv and
+// settings document; they differ only in the one credential variable the
+// environment carries.
+const (
+	AuthAPIKey       = "api_key"
+	AuthSubscription = "subscription"
+)
+
+// credentialVars is the environment variable each runtime.auth hands its
+// credential in: the metered API key, or the long-lived `claude setup-token`
+// token weft's hosted runs use.
+var credentialVars = map[string]string{
+	AuthAPIKey:       "ANTHROPIC_API_KEY",
+	AuthSubscription: "CLAUDE_CODE_OAUTH_TOKEN",
+}
 
 // minBudgetUSD is the smallest cap the argv can carry: the budget is rendered
 // to two decimals (§7.4), so anything under a cent would reach the CLI as
@@ -38,7 +49,7 @@ type Options struct {
 	ReadRoots      []string // optional tool-visible roots; defaults to RunDir
 	ExtraReadRoots []string // optional absolute roots outside RunDir the read tools also reach, e.g. a groom run's app repository
 	TimeoutSeconds int
-	APIKey         string
+	Credential     string // the API key for api_key, the OAuth token for subscription
 	Prompt         string // the rendered prompt.md text
 	PATH           string // the baked PATH for the child
 	HomeDir        string // HOME for the child
@@ -109,7 +120,9 @@ func Environ(o Options) ([]string, error) {
 		// cache) lands under the run directory, and therefore inside what the
 		// sandbox allows (§11).
 		"CLAUDE_CONFIG_DIR=" + o.ConfigDir(),
-		"ANTHROPIC_API_KEY=" + o.APIKey,
+		// The one credential, under the variable its auth reads: a run never
+		// carries both, so which account pays is never the CLI's choice.
+		credentialVars[o.Auth] + "=" + o.Credential,
 		"DISABLE_TELEMETRY=1",
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
 		"TZ=" + o.Timezone,
@@ -190,15 +203,15 @@ func toolRules(o Options, tool string) ([]string, bool) {
 }
 
 // requireLaunchable is the contract the argv, the environment and the settings
-// document are built against: phase 1 speaks api_key auth only, the two paths
+// document are built against: the auth is one credentialVars names, the two paths
 // every other path is derived from must be absolute — a relative or empty
 // RunDir would put the run's directories, and the child's cwd, wherever the
 // daemon happens to be running — and every value the argv or the environment
 // carries must be usable, since this package reads nothing ambient to fill a
 // gap.
 func requireLaunchable(o Options) error {
-	if o.Auth != AuthAPIKey {
-		return fmt.Errorf("runtime.auth %q: subscription auth (§7.4) is not implemented in phase 1", o.Auth)
+	if _, ok := credentialVars[o.Auth]; !ok {
+		return fmt.Errorf("runtime.auth %q: must be %q or %q", o.Auth, AuthAPIKey, AuthSubscription)
 	}
 	if !filepath.IsAbs(o.Bin) {
 		return fmt.Errorf("bin %q is not an absolute path", o.Bin)
@@ -247,10 +260,10 @@ func requireLaunchable(o Options) error {
 	}
 	// The child's environment is built, not inherited, so an empty value here
 	// reaches it as empty rather than falling back to the daemon's own. An
-	// empty key in particular buys a full launch that ends in the same §7.6
-	// auth class a revoked key produces, which §6.3 auto-pauses the agent on.
-	if o.APIKey == "" {
-		return fmt.Errorf("api key is empty: the run would launch and fail as if the credential were rejected")
+	// empty credential in particular buys a full launch that ends in the same
+	// §7.6 auth class a revoked one produces, which §6.3 auto-pauses the agent on.
+	if o.Credential == "" {
+		return fmt.Errorf("credential is empty: the run would launch and fail as if it were rejected")
 	}
 	if o.PATH == "" {
 		return fmt.Errorf("path is empty: the child inherits nothing to fall back on")

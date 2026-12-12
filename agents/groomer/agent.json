@@ -3,7 +3,7 @@
   "description": "Grooms a filed snag report into a ticket an agent can act on",
   "runtime": {
     "kind": "claude",
-    "auth": "api_key",
+    "auth": "subscription",
     "model": "sonnet",
     "max_turns": 30,
     "max_budget_usd": 1.00,

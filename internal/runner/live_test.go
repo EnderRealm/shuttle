@@ -192,6 +192,44 @@ func TestPipelineRecordsTheCompleteControlledRun(t *testing.T) {
 	}
 }
 
+// A subscription agent's model run, not only its probe, carries the weft OAuth
+// token and no API key.
+func TestPipelineRunsASubscriptionAgentOnTheWeftOAuthToken(t *testing.T) {
+	f := newLiveFixture(t, "success")
+	f.def.Manifest.Runtime.Auth = "subscription"
+	f.pipeline.Config.Weft.OAuthKeychainItem = "oauth"
+	f.pipeline.FindKey = func(item string) (string, error) {
+		if item != "oauth" {
+			return "", fmt.Errorf("missing key %q", item)
+		}
+		return "oauth-secret", nil
+	}
+	claude := f.pipeline.Config.Paths.ClaudeBin
+	if err := os.Rename(claude, claude+"-stub"); err != nil {
+		t.Fatal(err)
+	}
+	seen := filepath.Join(f.root, "credentials")
+	if err := os.WriteFile(claude, []byte(fmt.Sprintf(`#!/bin/sh
+if [ "$1" != --version ]; then
+  printf '%%s|%%s\n' "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "${ANTHROPIC_API_KEY-unset}" >> %q
+fi
+exec %q "$@"
+`, seen, claude+"-stub")), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := f.claim(t, ledger.TriggerManual)
+	if _, err := f.pipeline.Run(context.Background(), f.def, run, Options{NoDeliver: true}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(data), "oauth-secret|unset\noauth-secret|unset\n"; got != want {
+		t.Fatalf("probe and run saw (oauth|api key)\n%s\nwant\n%s", got, want)
+	}
+}
+
 func TestPipelineKeepsUnknownCostUnknown(t *testing.T) {
 	f := newLiveFixture(t, "unknown-cost")
 	run := f.claim(t, ledger.TriggerManual)

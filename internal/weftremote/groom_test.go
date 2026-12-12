@@ -94,7 +94,8 @@ printf '%%s\n' '{"type":"result","subtype":"success","is_error":false,"session_i
 		t.Fatal(err)
 	}
 	h.cfg.Paths.ClaudeBin, h.cfg.Paths.SRTBin = claude, srt
-	h.cfg.Anthropic.KeychainItem = "model"
+	// The groomer runs on the weft OAuth token (agents/groomer/agent.json).
+	oauth := h.cfg.WeftOAuthKeychainItem()
 	if h.def, err = agentdef.Load(filepath.Join("..", "..", "agents", "groomer")); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +103,7 @@ printf '%%s\n' '{"type":"result","subtype":"success","is_error":false,"session_i
 		Ledger: h.store, Config: h.cfg, Home: runs, HomeDir: runs, PATH: "/usr/bin:/bin",
 		Logger: h.service.log,
 		FindKey: func(item string) (string, error) {
-			if item != "model" {
+			if item != oauth {
 				return "", fmt.Errorf("missing key %q", item)
 			}
 			return "fixture-secret", nil

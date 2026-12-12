@@ -484,15 +484,21 @@ then stdin is closed. Single turn; there is no reply box.
 
 ### 7.4 Runtime: claude
 
-Two auth modes, chosen per agent by `runtime.auth`. Phase 1 uses `api_key`.
+Two auth modes, chosen per agent by `runtime.auth`: `api_key` and `subscription`.
+They share the argv, the settings document and the isolation below, and differ only
+in the one credential the environment carries.
 
-`api_key` runs with no OAuth credential, no `~/.claude` settings, no hooks, no MCP
-servers, no user plugins and no CLAUDE.md. That is exactly the determinism a
-scheduled run wants, and it removes the headless-OAuth-expiry failure (claude-code
-issue 79685) outright. The key comes from Keychain at launch and enters the child as
-`ANTHROPIC_API_KEY`; it is never written to disk by shuttle. The price is metered
-tokens: the daily agent is one summarise turn over a bounded bundle, so the expected
-cost is cents, and `max_budget_usd` caps it regardless.
+Both run with no `~/.claude` settings, no hooks, no MCP servers, no user plugins and
+no CLAUDE.md. That is exactly the determinism a scheduled run wants. The credential
+comes from Keychain at launch and is never written to disk by shuttle:
+
+- `api_key` reads `anthropic.keychain_item` into `ANTHROPIC_API_KEY`. The price is
+  metered API credits.
+- `subscription` reads `weft.oauth_keychain_item` (default `weft-claude-oauth-token`),
+  the long-lived `claude setup-token` token weft's hosted runs already use, into
+  `CLAUDE_CODE_OAUTH_TOKEN`, and bills the subscription. It is not a login under
+  `~/.claude`, so the headless-login expiry (claude-code issue 79685) that first kept
+  scheduled runs on `api_key` does not apply. The groomer runs on it.
 
 It does not use `--bare`, which was the original mechanism for all of this. `--bare`
 sets `CLAUDE_CODE_SIMPLE=1`, which on CLI 2.1.289 shrinks the built-in tool set to
@@ -502,8 +508,10 @@ Each property is instead held by a named mechanism, measured on 2.1.289 (2026-10
 with marker files planted in a scratch `$HOME` and run directory and the API
 requests captured:
 
-- **Credential.** `ANTHROPIC_API_KEY` is the only credential in an environment built
-  from scratch (below); the init event reports `apiKeySource: "ANTHROPIC_API_KEY"`.
+- **Credential.** The auth's one variable, `ANTHROPIC_API_KEY` or
+  `CLAUDE_CODE_OAUTH_TOKEN`, is the only credential in an environment built from
+  scratch (below); the init event reports `apiKeySource: "ANTHROPIC_API_KEY"` under
+  `api_key` and `"none"` under `subscription` (2.1.346).
   `CLAUDE_CONFIG_DIR` is the run's own `claude-home`, so there is no credentials file
   to find, and the CLI's Keychain lookups are for items suffixed with a hash of that
   directory (`Claude Code-credentials-<sha256[:8]>`, `Claude Code-<sha256[:8]>`),
@@ -537,17 +545,17 @@ fails, the run continues and the init event carries no `messaging_socket_path`; 
 `--unsafe-no-sandbox` run has the inbox.
 
 `TestRunInitExposesTheManifestToolsAndNothingAmbient` launches the installed binary
-through `claude.Run` and asserts the init event: exactly the manifest's tools,
-`apiKeySource` `ANTHROPIC_API_KEY`, no MCP servers and no project skill despite both
-being planted in the run directory, and no `memory_paths`. The init event precedes the
-first API request, so the test runs on a dummy key and stops the run there.
+through `claude.Run` under each auth and asserts the init event: exactly the
+manifest's tools, `apiKeySource` `ANTHROPIC_API_KEY` under `api_key` and anything else
+under `subscription`, no MCP servers and no project skill despite both being planted
+in the run directory, no `memory_paths`, and builtin plugins only. The init event
+precedes the first API request, so the test runs on a dummy credential and stops the
+run there.
 
-`subscription` is the fallback for a cost-sensitive agent later (the miner over long
-transcripts is the candidate). It needs the login the `api_key` isolation shuts out,
-so it keeps `--strict-mcp-config` and `disableAllHooks`, runs from a directory with
-no project settings, and keeps `~/.claude/.credentials.json` readable in the sandbox
-profile. Its preflight must detect an expired login and pause the agent (§6.3),
-because there is no headless recovery.
+A subscription token Anthropic rejects produces the same `system/api_retry`
+`authentication_failed` line as a rejected key (captured against the real API on
+2.1.346, `testdata/oauth-rejected.ndjson`), so it is the `auth` class and pauses the
+agent (§6.3).
 
 The argv:
 
@@ -608,7 +616,8 @@ The environment is built from scratch, not inherited: `PATH` (the baked one),
 `HOME`, `TMPDIR=<run>/tmp`, `CLAUDE_CODE_TMPDIR=<run>/tmp` (srt rewrites the
 child's `TMPDIR` to this, or to `/tmp/claude` when it is unset, so without it the
 model's temp writes leave the run directory),
-`CLAUDE_CONFIG_DIR=<run>/claude-home`, `ANTHROPIC_API_KEY`,
+`CLAUDE_CONFIG_DIR=<run>/claude-home`, `ANTHROPIC_API_KEY` or
+`CLAUDE_CODE_OAUTH_TOKEN` (one, by `runtime.auth`),
 `DISABLE_TELEMETRY=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `TZ`.
 Nothing else. weft inherits the
 whole environment and its `CommandWorker` strips only the three git override
@@ -641,13 +650,15 @@ EOF with no `result` is `no_result` (exit 0) or `died` (non-zero).
 
 Once per run, before any provider: `claude` binary is executable at the configured
 path and `claude --version` runs; `srt` is present and `srt -s <profile> -c true`
-exits 0 (0.24 s measured); the Keychain items resolve; `summaries.db` opens read-only
+exits 0 (0.24 s measured); the Keychain items resolve, the model credential's check
+named for the config key `runtime.auth` reads (`anthropic.keychain_item` or
+`weft.oauth_keychain_item`); `summaries.db` opens read-only
 and its schema is version 4 or later; `~/.ticket/config.yaml` parses and `central_root`
 exists; the Cloudflare token resolves (delivery is not attempted here), except on a
 `--no-deliver` run, which never sends. An auth
 preflight, the §7.4 argv with the prompt `ping`, `--model haiku`, `--max-turns 1` and
-`--tools Read`, with a 60 s timeout, runs once per daemon tick that has a due slot,
-not per run, and its cost is a rounding error. Any preflight failure is a `failed` run with the
+`--tools Read`, with a 60 s timeout and the agent's own credential, runs once per
+credential per daemon tick that has a due slot, not per run, and its cost is a rounding error. Any preflight failure is a `failed` run with the
 `preflight` class and a named check; an auth failure additionally pauses the agent.
 
 ### 7.6 Failure classes

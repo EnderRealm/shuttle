@@ -17,7 +17,8 @@ const (
 	subtypeDuringExecution = "error_during_execution"
 )
 
-// The system line that reports a rejected credential (§7.4).
+// The system line that reports a rejected credential (§7.4): an API key and a
+// subscription token alike (oauth-rejected.ndjson, captured on 2.1.346).
 const (
 	subtypeAPIRetry           = "api_retry"
 	errorAuthenticationFailed = "authentication_failed"

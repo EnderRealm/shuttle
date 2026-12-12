@@ -59,7 +59,7 @@ func stubOptions(t *testing.T, script string) Options {
 		// A stub that wedges must fail on this rather than on the package
 		// timeout; the cases that test the timeout raise or lower it.
 		TimeoutSeconds: 30,
-		APIKey:         "stub-key",
+		Credential:     "stub-key",
 		Prompt:         "summarise the day",
 		PATH:           "/usr/bin:/bin",
 		HomeDir:        dir,
@@ -544,7 +544,7 @@ func TestRunSuccessPreparesTheRunDirectory(t *testing.T) {
 		"TMPDIR":             o.TmpDir(),
 		"CLAUDE_CODE_TMPDIR": o.TmpDir(),
 		"CLAUDE_CONFIG_DIR":  o.ConfigDir(),
-		"ANTHROPIC_API_KEY":  o.APIKey,
+		"ANTHROPIC_API_KEY":  o.Credential,
 		"DISABLE_TELEMETRY":  "1",
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 		"TZ": o.Timezone,
@@ -608,7 +608,7 @@ func installedOptions(t *testing.T) Options {
 		MaxBudgetUSD:   0.05,
 		Tools:          []string{"Read", "Glob", "Grep", "Write"},
 		TimeoutSeconds: 60,
-		APIKey:         "sk-ant-invalid",
+		Credential:     "sk-ant-invalid",
 		Prompt:         "Reply with exactly the word ok.",
 		PATH:           "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
 		HomeDir:        dir,
@@ -620,60 +620,84 @@ func installedOptions(t *testing.T) Options {
 // assertion in this package while the CLI handed the model Read alone. Free —
 // the init event precedes the first API request and the run is stopped on it —
 // so it runs wherever the binary is installed rather than behind an opt-in.
+// Each auth is held to the same isolation; only the credential's source differs.
 func TestRunInitExposesTheManifestToolsAndNothingAmbient(t *testing.T) {
-	o := installedOptions(t)
-	// Project configuration in the run's cwd, which the CLI loads unless told
-	// not to: an MCP server, dropped by --strict-mcp-config and by the empty
-	// --setting-sources alike (measured on 2.1.289), and a skill only the
-	// latter keeps out.
-	if err := os.MkdirAll(filepath.Join(o.RunDir, ".claude", "skills", "probe"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(o.RunDir, ".mcp.json"), []byte(`{"mcpServers":{"probe":{"command":"/usr/bin/true"}}}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(o.RunDir, ".claude", "skills", "probe", "SKILL.md"), []byte("---\nname: probe\ndescription: probe\n---\nprobe\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	for _, tt := range []struct {
+		auth       string
+		credential string
+	}{
+		{AuthAPIKey, "sk-ant-invalid"},
+		{AuthSubscription, "sk-ant-oat01-invalid"},
+	} {
+		t.Run(tt.auth, func(t *testing.T) {
+			o := installedOptions(t)
+			o.Auth = tt.auth
+			o.Credential = tt.credential
+			// Project configuration in the run's cwd, which the CLI loads unless
+			// told not to: an MCP server, dropped by --strict-mcp-config and by the
+			// empty --setting-sources alike (measured on 2.1.289), and a skill only
+			// the latter keeps out.
+			if err := os.MkdirAll(filepath.Join(o.RunDir, ".claude", "skills", "probe"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(o.RunDir, ".mcp.json"), []byte(`{"mcpServers":{"probe":{"command":"/usr/bin/true"}}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(o.RunDir, ".claude", "skills", "probe", "SKILL.md"), []byte("---\nname: probe\ndescription: probe\n---\nprobe\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	transcript := &initWatcher{found: cancel}
-	var stderr bytes.Buffer
-	if _, err := Run(ctx, o, transcript, &stderr); err != nil {
-		t.Fatal(err)
-	}
-	line := transcript.initLine()
-	if line == nil {
-		t.Fatalf("no system/init event before the run ended; stderr %q", stderr.String())
-	}
-	var init struct {
-		Tools        []string          `json:"tools"`
-		APIKeySource string            `json:"apiKeySource"`
-		MCPServers   []json.RawMessage `json:"mcp_servers"`
-		Skills       []string          `json:"skills"`
-		MemoryPaths  json.RawMessage   `json:"memory_paths"`
-	}
-	if err := json.Unmarshal(line, &init); err != nil {
-		t.Fatalf("init event %s: %v", line, err)
-	}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			transcript := &initWatcher{found: cancel}
+			var stderr bytes.Buffer
+			if _, err := Run(ctx, o, transcript, &stderr); err != nil {
+				t.Fatal(err)
+			}
+			line := transcript.initLine()
+			if line == nil {
+				t.Fatalf("no system/init event before the run ended; stderr %q", stderr.String())
+			}
+			var init struct {
+				Tools        []string          `json:"tools"`
+				APIKeySource string            `json:"apiKeySource"`
+				MCPServers   []json.RawMessage `json:"mcp_servers"`
+				Skills       []string          `json:"skills"`
+				MemoryPaths  json.RawMessage   `json:"memory_paths"`
+				Plugins      []struct {
+					Source string `json:"source"`
+					Path   string `json:"path"`
+				} `json:"plugins"`
+			}
+			if err := json.Unmarshal(line, &init); err != nil {
+				t.Fatalf("init event %s: %v", line, err)
+			}
 
-	got := slices.Sorted(slices.Values(init.Tools))
-	want := slices.Sorted(slices.Values(o.Tools))
-	if !slices.Equal(got, want) {
-		t.Errorf("init tools = %q, want exactly the manifest's %q", init.Tools, want)
-	}
-	if init.APIKeySource != "ANTHROPIC_API_KEY" {
-		t.Errorf("init apiKeySource = %q, want ANTHROPIC_API_KEY", init.APIKeySource)
-	}
-	if len(init.MCPServers) != 0 {
-		t.Errorf("init mcp_servers = %s, want none", init.MCPServers)
-	}
-	if slices.Contains(init.Skills, "probe") {
-		t.Errorf("init skills = %q: the run directory's project skill loaded", init.Skills)
-	}
-	if len(init.MemoryPaths) != 0 && string(init.MemoryPaths) != "null" {
-		t.Errorf("init memory_paths = %s, want auto-memory off", init.MemoryPaths)
+			got := slices.Sorted(slices.Values(init.Tools))
+			want := slices.Sorted(slices.Values(o.Tools))
+			if !slices.Equal(got, want) {
+				t.Errorf("init tools = %q, want exactly the manifest's %q", init.Tools, want)
+			}
+			// A subscription run reports none (measured on 2.1.346): the OAuth
+			// token is not an API key source, and the metered key must not be one.
+			if (init.APIKeySource == "ANTHROPIC_API_KEY") != (tt.auth == AuthAPIKey) {
+				t.Errorf("init apiKeySource = %q under %s auth", init.APIKeySource, tt.auth)
+			}
+			if len(init.MCPServers) != 0 {
+				t.Errorf("init mcp_servers = %s, want none", init.MCPServers)
+			}
+			if slices.Contains(init.Skills, "probe") {
+				t.Errorf("init skills = %q: the run directory's project skill loaded", init.Skills)
+			}
+			if len(init.MemoryPaths) != 0 && string(init.MemoryPaths) != "null" {
+				t.Errorf("init memory_paths = %s, want auto-memory off", init.MemoryPaths)
+			}
+			for _, plugin := range init.Plugins {
+				if plugin.Path != "builtin" {
+					t.Errorf("init plugin %s at %s: want the CLI's builtins only", plugin.Source, plugin.Path)
+				}
+			}
+		})
 	}
 }
 
@@ -737,6 +761,49 @@ func TestRunPermitsWritesToOutAndNothingElse(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s: a denied write landed (%v)", path, err)
 		}
+	}
+}
+
+// A subscription token Anthropic rejects is the auth class §7.5 pauses on, not
+// died. The API is a stand-in that answers as Anthropic answered an invalid
+// CLAUDE_CODE_OAUTH_TOKEN (captured on 2.1.346 in testdata/oauth-rejected.ndjson);
+// what is under test is that the real CLI sends the token as the bearer and
+// reports the 401 on the line this package classifies.
+func TestRunClassesARejectedSubscriptionTokenAsAuth(t *testing.T) {
+	o := installedOptions(t)
+	o.Auth = AuthSubscription
+	o.Credential = "sk-ant-oat01-rejected"
+	var (
+		mu      sync.Mutex
+		bearers []string
+	)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		bearers = append(bearers, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"type":"error","error":{"type":"authentication_error","message":"OAuth access token is invalid."}}`)
+	}))
+	defer api.Close()
+	o.Launcher = []string{"/usr/bin/env", "ANTHROPIC_BASE_URL=" + api.URL}
+
+	var transcript, stderr bytes.Buffer
+	out, err := Run(context.Background(), o, &transcript, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Class != failure.Auth {
+		t.Fatalf("class = %q, detail %q, want %q; transcript %s", out.Class, out.Detail, failure.Auth, transcript.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bearers) == 0 || bearers[0] != "Bearer "+o.Credential {
+		t.Errorf("authorization headers = %q, want the subscription token as the bearer", bearers)
 	}
 }
 
@@ -861,7 +928,7 @@ func TestRunLive(t *testing.T) {
 		MaxBudgetUSD:   0.05,
 		Tools:          []string{"Read"},
 		TimeoutSeconds: 120,
-		APIKey:         liveAPIKey(t),
+		Credential:     liveAPIKey(t),
 		Prompt:         "Reply with exactly the word ok.",
 		PATH:           "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
 		HomeDir:        dir,

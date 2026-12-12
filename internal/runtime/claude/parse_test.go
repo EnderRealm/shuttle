@@ -66,6 +66,18 @@ func TestStreamFixtures(t *testing.T) {
 			costReported: true,
 		},
 		{
+			// An invalid CLAUDE_CODE_OAUTH_TOKEN against the real API, captured
+			// on 2.1.346: the same api_retry line as a rejected key, and a
+			// terminal line whose subtype says success under is_error.
+			fixture:      "oauth-rejected.ndjson",
+			sessionID:    "oauth-fixture-session",
+			authFailed:   true,
+			hasResult:    true,
+			subtype:      "success",
+			costReported: true,
+			numTurns:     1,
+		},
+		{
 			fixture:      "budget-stop.ndjson",
 			sessionID:    "budget-fixture-session",
 			hasResult:    true,

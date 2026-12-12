@@ -207,7 +207,8 @@ func (p *Pipeline) executeRuntime(
 	opts Options,
 	record resultRecord,
 ) (*claude.Outcome, ledger.Result, resultRecord, string, error) {
-	key, err := preflight.key(p.Config.Anthropic.KeychainItem)
+	_, item := credential(p.Config, def.Manifest.Runtime.Auth)
+	secret, err := preflight.key(item)
 	if err != nil {
 		return nil, ledger.Result{}, record, failure.Preflight, err
 	}
@@ -223,7 +224,7 @@ func (p *Pipeline) executeRuntime(
 		Auth: def.Manifest.Runtime.Auth, Model: def.Manifest.Runtime.Model,
 		MaxTurns: def.Manifest.Runtime.MaxTurns, MaxBudgetUSD: def.Manifest.Runtime.MaxBudgetUSD,
 		Tools: def.Manifest.Runtime.Tools, TimeoutSeconds: def.Manifest.Runtime.TimeoutSeconds,
-		APIKey: key, Prompt: run.Prompt, PATH: p.PATH, HomeDir: p.HomeDir,
+		Credential: secret, Prompt: run.Prompt, PATH: p.PATH, HomeDir: p.HomeDir,
 		Timezone: run.Loc.String(),
 	}
 	if def.Manifest.Observer != nil {

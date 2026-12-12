@@ -165,7 +165,8 @@ generic password holding a long-lived token from `claude setup-token`; the daemo
 reads it at each launch and hands it to the worker as `CLAUDE_CODE_OAUTH_TOKEN`,
 which reaches the agent user through the sudoers `env_keep`, because an agent
 user cannot read the Keychain where the CLI keeps the subscription credential.
-It is never in argv. The daemon refuses a listener outside loopback or
+A shuttle agent whose manifest sets `runtime.auth` to `subscription` (the groomer)
+runs on the same item (phase 1 design §7.4). It is never in argv. The daemon refuses a listener outside loopback or
 `100.64.0.0/10`, and refuses each segment before spawning the worker if that item
 is missing or the worker does not list the `agent_user` capability.
 

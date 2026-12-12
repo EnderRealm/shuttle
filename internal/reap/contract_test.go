@@ -23,7 +23,7 @@ func TestSettingsArgumentIsTheRuntimeArgvs(t *testing.T) {
 		MaxBudgetUSD:   0.05,
 		Tools:          []string{"Read"},
 		TimeoutSeconds: 30,
-		APIKey:         "stub-key",
+		Credential:     "stub-key",
 		Prompt:         "summarise the day",
 		PATH:           "/usr/bin:/bin",
 		HomeDir:        dir,

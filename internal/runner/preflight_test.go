@@ -104,6 +104,57 @@ func TestPreflightFollowsDeclaredRequirementsBeforeSpend(t *testing.T) {
 	}
 }
 
+// A subscription agent's probe carries the weft OAuth token and no API key,
+// and the tick caches each credential's result apart: the api_key agent's pass
+// says nothing about the subscription token.
+func TestAuthProbeReadsTheCredentialTheAgentsAuthNames(t *testing.T) {
+	ctx := context.Background()
+	p, def, dir, calls := preflightFixture(t)
+	if err := os.WriteFile(p.Config.Paths.ClaudeBin, []byte(fmt.Sprintf(`#!/bin/sh
+if [ "$1" = --version ]; then exit 0; fi
+printf '%%s|%%s\n' "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "${ANTHROPIC_API_KEY-unset}" >> '%s'
+cat >/dev/null
+printf '%%s\n' '{"type":"result","subtype":"success","total_cost_usd":0.001}'
+`, calls)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p.Config.Weft.OAuthKeychainItem = "oauth"
+	p.findKey = func(item string) (string, error) {
+		switch item {
+		case "model":
+			return "api-secret", nil
+		case "oauth":
+			return "oauth-secret", nil
+		}
+		return "", fmt.Errorf("missing keychain item %q", item)
+	}
+	subscription := *def
+	subscription.Name = "groomer"
+	subscription.Manifest.Runtime.Auth = "subscription"
+
+	tick := &AuthTick{}
+	for _, d := range []*agentdef.Definition{def, &subscription, &subscription} {
+		names, err := tick.Check(ctx, p, d, dir)
+		if err != nil {
+			t.Fatalf("%s: %v", d.Manifest.Runtime.Auth, err)
+		}
+		want := "anthropic.keychain_item"
+		if d.Manifest.Runtime.Auth == "subscription" {
+			want = "weft.oauth_keychain_item"
+		}
+		if !slices.Contains(names, want) {
+			t.Errorf("%s checks = %v, want %s", d.Manifest.Runtime.Auth, names, want)
+		}
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(data), "unset|api-secret\noauth-secret|unset\n"; got != want {
+		t.Fatalf("probes saw (oauth|api key)\n%s\nwant\n%s", got, want)
+	}
+}
+
 func TestPreflightMissingRequirementsNeverProbeAuth(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -111,8 +162,10 @@ func TestPreflightMissingRequirementsNeverProbeAuth(t *testing.T) {
 	}{
 		{"claude", func(p Preflight, d *agentdef.Definition) { p.Config.Paths.ClaudeBin = "/missing/claude" }},
 		{"srt", func(p Preflight, d *agentdef.Definition) { p.Config.Paths.SRTBin = "/missing/srt" }},
-		{"runtime", func(p Preflight, d *agentdef.Definition) { d.Manifest.Runtime.Auth = "subscription" }},
+		{"runtime", func(p Preflight, d *agentdef.Definition) { d.Manifest.Runtime.Auth = "oauth" }},
 		{"anthropic.keychain_item", func(p Preflight, d *agentdef.Definition) { p.Config.Anthropic.KeychainItem = "missing" }},
+		// The fixture's Keychain holds no weft-claude-oauth-token, the default.
+		{"weft.oauth_keychain_item", func(p Preflight, d *agentdef.Definition) { d.Manifest.Runtime.Auth = "subscription" }},
 		{"input.loom-sessions", func(p Preflight, d *agentdef.Definition) {
 			d.Manifest.Inputs = []agentdef.Input{{Provider: "loom-sessions"}}
 		}},
@@ -296,39 +349,46 @@ func TestDailyPreflightSchemaConfigAndMail(t *testing.T) {
 	}
 }
 
+// A rejected subscription token pauses its agent as a rejected key does (§7.5).
 func TestAuthRejectionUsesExistingPausePolicy(t *testing.T) {
-	p, d, dir, _ := preflightFixture(t)
-	if err := os.WriteFile(p.Config.Paths.ClaudeBin, []byte(`#!/bin/sh
+	for _, auth := range []string{"api_key", "subscription"} {
+		t.Run(auth, func(t *testing.T) {
+			p, d, dir, _ := preflightFixture(t)
+			if err := os.WriteFile(p.Config.Paths.ClaudeBin, []byte(`#!/bin/sh
 if [ "$1" = --version ]; then exit 0; fi
 cat >/dev/null
 printf '%s\n' '{"type":"system","subtype":"api_retry","error":"authentication_failed"}'
 exit 1
 `), 0700); err != nil {
-		t.Fatal(err)
-	}
-	_, err := (&AuthTick{}).Check(context.Background(), p, d, dir)
-	var check *CheckError
-	if !errors.As(err, &check) || check.Class != failure.Auth {
-		t.Fatalf("auth: %v", err)
-	}
-	store, err := ledger.Open(filepath.Join(dir, "runs.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	run, ok, err := store.Claim(d.Name, time.Now(), ledger.TriggerManual)
-	if err != nil || !ok {
-		t.Fatalf("claim: %v", err)
-	}
-	if err := store.Fail(run.ID, check.Class, check.Error(), ledger.Result{}); err != nil {
-		t.Fatal(err)
-	}
-	agent, err := store.Agent(d.Name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !agent.Paused || agent.PausedReason.String != ledger.PauseAuth || agent.FailureStreak != 1 {
-		t.Fatalf("agent: %+v", agent)
+				t.Fatal(err)
+			}
+			d.Manifest.Runtime.Auth = auth
+			p.Config.Weft.OAuthKeychainItem = "model"
+			_, err := (&AuthTick{}).Check(context.Background(), p, d, dir)
+			var check *CheckError
+			if !errors.As(err, &check) || check.Class != failure.Auth {
+				t.Fatalf("auth: %v", err)
+			}
+			store, err := ledger.Open(filepath.Join(dir, "runs.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			run, ok, err := store.Claim(d.Name, time.Now(), ledger.TriggerManual)
+			if err != nil || !ok {
+				t.Fatalf("claim: %v", err)
+			}
+			if err := store.Fail(run.ID, check.Class, check.Error(), ledger.Result{}); err != nil {
+				t.Fatal(err)
+			}
+			agent, err := store.Agent(d.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !agent.Paused || agent.PausedReason.String != ledger.PauseAuth || agent.FailureStreak != 1 {
+				t.Fatalf("agent: %+v", agent)
+			}
+		})
 	}
 }
 
