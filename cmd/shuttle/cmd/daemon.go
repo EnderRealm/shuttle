@@ -60,6 +60,11 @@ the run rewrites the report's ticket and leaves it in backlog. A failed groom
 leaves the ticket as filed and is tried again every minute, at most three runs
 per report; shuttle groom <report-id> runs another by hand.
 
+With weft.folio and weft.report_intake both set, the weft service also pulls
+the reports web apps drop in Folio into the intake, through a loopback-only
+listener, and logs each poll, report sent and answer to
+~/.shuttle/report-puller.log.
+
 When an observer registration names held_notebook, the daemon also serves the
 observer door that shuttle observer calls (docs/observer-contract.md §12), at
 $SHUTTLE_OBSERVER_SOCKET or /Users/Shared/weft/observer/door.sock, logging

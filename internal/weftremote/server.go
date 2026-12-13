@@ -111,6 +111,9 @@ type Service struct {
 	// reportRetry is how often it tries again while a report is unfiled.
 	reportWake  chan struct{}
 	reportRetry time.Duration
+	// reportPull is how often the puller polls Folio for web reports while
+	// each poll is clean.
+	reportPull time.Duration
 	// groomer is the groom the filer launches for each filed report, and
 	// groomWake wakes the groom worker once a report is filed; it retries a
 	// failed groom every reportRetry. groomReasons is the reason last logged
@@ -169,7 +172,8 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 		folders: newFolderHandles(), terms: map[string]*terminalSession{}, books: newBookDocuments(),
 		notebooks: newBookNotebooks(), bookPushes: newBookPushes(), bookPushRetry: 15 * time.Second,
 		binds: map[string]chan struct{}{}, reportWake: make(chan struct{}, 1), reportRetry: time.Minute,
-		groomWake: make(chan struct{}, 1), groomReasons: map[string]string{}, heldReports: map[string]*reportRecord{},
+		reportPull: reportPullInterval, groomWake: make(chan struct{}, 1), groomReasons: map[string]string{},
+		heldReports: map[string]*reportRecord{},
 	}
 	// Dispatch spawns segments through the supervisor, under the contract the
 	// worker probe found; each settled segment may free the slot and
@@ -220,6 +224,7 @@ func (s *Service) Serve(ctx context.Context, listener net.Listener) error {
 	go s.watchRetention(ctx)
 	go s.pushBooks(ctx)
 	go s.fileReports(ctx)
+	go s.pullReports(ctx)
 	if s.groomer != nil {
 		go s.groomReports(ctx)
 	}

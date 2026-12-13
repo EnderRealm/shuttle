@@ -223,6 +223,19 @@ ticket in testing is not filed as a bug: the ticket is failed through tk, back t
 `before`. A Fail of a ticket that does not exist or is not in testing is filed as a new
 problem, with a note on its ticket saying why.
 
+With both `folio` and `report_intake` set, the daemon also pulls the reports web apps drop
+in Folio (snag's `docs/report-contract.md` §10.4). It binds a second intake on an
+ephemeral `127.0.0.1` port that serves only `POST /snag/v1/reports`, and every minute
+lists what Folio holds with the Folio agent token, fetches each held report and posts its
+bytes unchanged to that loopback intake with the report-only token. A 202 deletes the
+report from Folio, and nothing else does; no answer, a 401, 408, 429 or 5xx leaves it
+held, and the puller backs off, doubling the wait up to 15 minutes until a poll is clean;
+any other answer marks it refused in Folio with the intake's status and body, and it is
+not sent again. Each poll, each report sent and each answer is logged by report id, size,
+status and code to `~/.shuttle/report-puller.log`, never a token, the words or the
+picture. With either unset, or the loopback port not bound, the puller is off and the
+host log says why once.
+
 Once a report is filed as a new problem, the daemon launches the report-triggered agent
 (`agents/groomer`) for it, one groom at a time and apart from the filing, which never
 waits on it. The run is claimed through the same gate as every other agent's (one run at a
