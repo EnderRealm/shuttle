@@ -1,0 +1,26 @@
+{
+  "name": "harness",
+  "description": "Daily reading of the harness notebook's standing questions against collected evidence",
+  "runtime": {
+    "kind": "claude",
+    "auth": "subscription",
+    "model": "sonnet",
+    "max_turns": 20,
+    "max_budget_usd": 1.50,
+    "timeout_seconds": 900,
+    "tools": ["Read", "Glob", "Grep", "Write"]
+  },
+  "triggers": [
+    { "kind": "cron", "expression": "15 5 * * *", "timezone": "America/Los_Angeles" }
+  ],
+  "inputs": [],
+  "observer": { "config": "harness" },
+  "outputs": {
+    "email": { "max": 1 },
+    "file":  { "dir": "harness", "max": 1 }
+  },
+  "sandbox": {
+    "kind": "srt",
+    "allowed_domains": []
+  }
+}

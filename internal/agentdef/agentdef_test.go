@@ -1,11 +1,14 @@
 package agentdef
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"shuttle/internal/observer"
 )
 
 const validManifest = `{
@@ -78,6 +81,68 @@ func TestLoadRepoDailyAgent(t *testing.T) {
 	}
 	if def.Manifest.Sandbox.Kind != sandboxKindSRT {
 		t.Errorf("sandbox.kind = %q, want srt", def.Manifest.Sandbox.Kind)
+	}
+}
+
+func TestLoadRepoHarnessAgent(t *testing.T) {
+	def, err := Load(filepath.Join("..", "..", "agents", "harness"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	m := def.Manifest
+	if len(m.Triggers) != 1 || m.Triggers[0] != (Trigger{Kind: triggerKindCron, Expression: "15 5 * * *", Timezone: "America/Los_Angeles"}) {
+		t.Errorf("triggers = %+v, want one cron at 05:15 America/Los_Angeles", m.Triggers)
+	}
+	if m.Observer == nil || m.Observer.Config != "harness" {
+		t.Errorf("observer = %+v, want config harness", m.Observer)
+	}
+	if len(m.Inputs) != 0 {
+		t.Errorf("inputs = %+v, want none", m.Inputs)
+	}
+	if m.Outputs.Email == nil || m.Outputs.Email.Max != 1 {
+		t.Errorf("outputs.email = %+v, want max 1", m.Outputs.Email)
+	}
+	if m.Outputs.File == nil || *m.Outputs.File != (FileOutput{Dir: "harness", Max: 1}) {
+		t.Errorf("outputs.file = %+v, want dir harness, max 1", m.Outputs.File)
+	}
+}
+
+// The prompt's worked example is the only statement of the payload shapes the
+// model sees, and one refused item loses the whole run, so it is held to the
+// validators a run's output meets.
+func TestHarnessWorkedExampleValidates(t *testing.T) {
+	def, err := Load(filepath.Join("..", "..", "agents", "harness"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	_, example, _ := strings.Cut(def.Prompt, "```json\n")
+	example, _, ok := strings.Cut(example, "\n```")
+	if !ok {
+		t.Fatal("prompt has no json example")
+	}
+	var out struct {
+		Silent      *bool             `json:"silent"`
+		Subject     string            `json:"subject"`
+		Assessments []json.RawMessage `json:"assessments"`
+		Actions     []json.RawMessage `json:"actions"`
+	}
+	dec := json.NewDecoder(strings.NewReader(example))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&out); err != nil {
+		t.Fatalf("example: %v", err)
+	}
+	if out.Silent == nil || len(out.Assessments) == 0 || len(out.Actions) == 0 {
+		t.Fatalf("example = %+v, want silent, an assessment and an action", out)
+	}
+	for i, raw := range out.Assessments {
+		if _, err := observer.ValidateAssessment(raw); err != nil {
+			t.Errorf("assessments[%d]: %v", i, err)
+		}
+	}
+	for i, raw := range out.Actions {
+		if _, err := observer.ValidateAction(raw); err != nil {
+			t.Errorf("actions[%d]: %v", i, err)
+		}
 	}
 }
 
