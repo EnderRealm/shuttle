@@ -941,7 +941,12 @@ through the copied loom `launchd.Install` (validate, write, `plutil -lint`, boot
 wait, bootstrap with retry, kickstart): `Program` is the resolved binary,
 `Args: ["daemon"]`, `RunAtLoad`, `KeepAlive`, `ThrottleIntervalSeconds: 30`, `LogPath
 ~/.shuttle/daemon.log`, `Env: {SHUTTLE_HOME, SHUTTLE_AGENTS_DIR, PATH}` with loom's
-`canonicalPath()` list. No secret is in the plist. A companion
+`canonicalPath()` list, and `ProcessType` `Interactive`. Without it launchd treats the
+daemon as a standard job and may throttle its CPU and I/O, and the hosted worker and
+every scheduled agent run under the daemon: measured on the Studio, a hosted `swift
+test` ran about twice as long as from a shell and failed on its own timeouts. The
+watchdog, updater and export jobs leave `ProcessType` unset. No secret is in the
+plist. A companion
 `com.shuttle.daemon-watchdog.plist` runs the same binary with `Args: ["watchdog"]`
 and the same environment and log; every five seconds it kickstarts a processless
 daemon. This supplies explicit demand when macOS 26 leaves a KeepAlive respawn

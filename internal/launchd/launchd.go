@@ -38,6 +38,8 @@ const (
 	daemonLogFile  = "daemon.log"
 	updaterLogFile = "updater.log"
 	exportLogFile  = "export.log"
+
+	processTypeInteractive = "Interactive"
 )
 
 // exportTime is when the export job starts each day, local time: after the
@@ -54,6 +56,9 @@ type Spec struct {
 	KeepAlive               bool
 	RunAtLoad               bool
 	ThrottleIntervalSeconds int
+	// ProcessType, when set, is launchd's resource class for the job. Unset
+	// leaves the job standard, which launchd may throttle.
+	ProcessType string
 	// StartCalendarInterval, when set, starts the job once a day at that
 	// time. launchd runs a start missed while the Mac slept on wake.
 	StartCalendarInterval *Calendar
@@ -103,6 +108,9 @@ func (s Spec) PlistXML() string {
 	}
 	if s.ThrottleIntervalSeconds > 0 {
 		fmt.Fprintf(&b, "    <key>ThrottleInterval</key>\n    <integer>%d</integer>\n", s.ThrottleIntervalSeconds)
+	}
+	if s.ProcessType != "" {
+		writeStringKey(&b, "ProcessType", s.ProcessType)
 	}
 	if c := s.StartCalendarInterval; c != nil {
 		b.WriteString("    <key>StartCalendarInterval</key>\n    <dict>\n")
@@ -165,6 +173,9 @@ func DaemonSpec(program string) (Spec, error) {
 		KeepAlive:               true,
 		RunAtLoad:               true,
 		ThrottleIntervalSeconds: 30,
+		// The hosted worker and every scheduled agent run under the daemon;
+		// as a standard job they ran about twice as slow as from a shell.
+		ProcessType: processTypeInteractive,
 	}, nil
 }
 
@@ -181,9 +192,11 @@ func DaemonSpecs(program string) ([]Spec, error) {
 	watchdog := daemon
 	watchdog.Label = WatchdogLabel
 	watchdog.Args = []string{"watchdog"}
+	watchdog.ProcessType = ""
 	updater := daemon
 	updater.Label = UpdaterLabel
 	updater.Args = []string{"updater", "daemon"}
+	updater.ProcessType = ""
 	updater.LogPath = filepath.Join(filepath.Dir(daemon.LogPath), updaterLogFile)
 	updater.Env = maps.Clone(daemon.Env)
 	// The updater re-installs its own job from this environment, so a

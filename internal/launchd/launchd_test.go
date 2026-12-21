@@ -207,6 +207,42 @@ func TestDaemonPlistLints(t *testing.T) {
 	}
 }
 
+// launchd may throttle the CPU and I/O of a job with no ProcessType, and the
+// hosted worker and every agent run under the daemon.
+func TestDaemonPlistIsInteractive(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv(config.EnvHome, home)
+	t.Setenv(config.EnvAgentsDir, filepath.Join(home, "agents"))
+	spec, err := DaemonSpec("/bin/shuttle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plist := spec.PlistXML()
+	want := "    <key>ProcessType</key>\n    <string>Interactive</string>\n"
+	if !strings.Contains(plist, want) {
+		t.Fatalf("daemon plist lacks ProcessType Interactive:\n%s", plist)
+	}
+}
+
+func TestCompanionPlistsKeepDefaultProcessType(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv(config.EnvHome, home)
+	t.Setenv(config.EnvAgentsDir, filepath.Join(home, "agents"))
+	specs, err := DaemonSpecs("/bin/shuttle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	export, err := ExportSpec("/bin/shuttle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []Spec{specs[1], specs[2], export} {
+		if plist := spec.PlistXML(); strings.Contains(plist, "<key>ProcessType</key>") {
+			t.Fatalf("%s plist carries ProcessType:\n%s", spec.Label, plist)
+		}
+	}
+}
+
 func TestInstallRetriesTransientBootstrapAndWritesPlist(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	spec := Spec{
