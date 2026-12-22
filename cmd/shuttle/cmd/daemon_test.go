@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"shuttle/internal/config"
 	"shuttle/internal/launchd"
 	"shuttle/internal/ledger"
 	"shuttle/internal/runner"
@@ -331,5 +333,108 @@ func TestDaemonReapsInFlightRunsBeforeTheFirstTick(t *testing.T) {
 		if row.ID == run.ID {
 			t.Fatalf("run %s is in flight again after the pass", run.ID)
 		}
+	}
+}
+
+// A door that cannot take its socket ends the start before the weft restart
+// pass touches the queue, as a weft address that cannot be bound does;
+// otherwise every launchd retry of the failing start repeats that pass.
+func TestDaemonDoorBindFailsBeforeWeftRestart(t *testing.T) {
+	shuttleEnv(t)
+	home := os.Getenv("SHUTTLE_HOME")
+	token := weftToken
+	t.Cleanup(func() { weftToken = token })
+	weftToken = func(*config.Config) (string, error) { return "token", nil }
+	// os.TempDir() rather than t.TempDir(): the socket path has to fit the
+	// 104-byte sun_path limit.
+	root, err := os.MkdirTemp("", "door-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	socket := filepath.Join(root, "observer", "door.sock")
+	t.Setenv(config.EnvObserverSocket, socket)
+	definition := filepath.Join(home, "definition.json")
+	if err := os.WriteFile(definition, []byte(`{
+  "contract_version": "observer-run/v1",
+  "revision": "door-r1",
+  "identity": {"domain": "harness", "observer": "shuttle"},
+  "questions": [],
+  "instructions": "Report only what the retained evidence supports."
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// nobody stands in for an agent user: an account outside admin and staff
+	// that is not the operator, which is all the loader checks.
+	writeConfig(t, fmt.Sprintf(`{
+  "paths": {"tk_config": %q},
+  "weft": {"listen": "127.0.0.1:0", "worker_bin": %q, "weft_root": %q, "segment_timeout_seconds": 60, "agent_users": ["nobody"]},
+  "observers": {"fixture": {"definition": %q, "held_notebook": true}}
+}`, filepath.Join(t.TempDir(), "config.yaml"), fakeWorker(t, "exit 1"), filepath.Join(t.TempDir(), "weft"), definition))
+
+	// An open terminal session is what the restart pass's first step
+	// interrupts (weft-service/v2 §12 step 3).
+	store, err := openLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var terminal *ledger.WeftTerminal
+	if err := store.WeftTx(func(tx *ledger.WeftTx) error {
+		terminal, err = tx.OpenTerminal(ledger.WeftTerminalOpen{Kind: "shell", TargetKind: ledger.WeftTargetFolder,
+			TargetID: "h-1", Path: "/tmp", Cols: 80, Rows: 24})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	state := func() string {
+		t.Helper()
+		store, err := openLedger()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		got, err := store.WeftTerminal(terminal.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.State
+	}
+
+	logs := &syncBuffer{}
+	daemonCmd.SetErr(logs)
+	t.Cleanup(func() {
+		daemonCmd.SetErr(nil)
+		daemonCmd.SetContext(context.Background())
+	})
+	// Another daemon serving the door is what holds its socket.
+	if err := os.MkdirAll(filepath.Dir(socket), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	held, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemonCmd.SetContext(context.Background())
+	if err := daemonCmd.RunE(daemonCmd, nil); err == nil || !strings.Contains(err.Error(), "already served") {
+		t.Fatalf("daemon error = %v, want the door's socket already served\n%s", err, logs.String())
+	}
+	if got := state(); got != ledger.WeftTerminalStarting {
+		t.Fatalf("terminal is %s after the failed start, want %s untouched\n%s", got, ledger.WeftTerminalStarting, logs.String())
+	}
+	held.Close()
+
+	// Cancelled up front: the loop runs one tick and returns on ctx.Done.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	daemonCmd.SetContext(ctx)
+	if err := daemonCmd.RunE(daemonCmd, nil); err != nil {
+		t.Fatalf("daemon: %v\n%s", err, logs.String())
+	}
+	if got := state(); got != ledger.WeftTerminalInterrupted {
+		t.Fatalf("terminal is %s after the start, want %s\n%s", got, ledger.WeftTerminalInterrupted, logs.String())
+	}
+	if n := strings.Count(logs.String(), "terminal "+terminal.ID+" pid=0 action="); n != 1 {
+		t.Fatalf("the restart pass interrupted the terminal %d times, want once\n%s", n, logs.String())
 	}
 }

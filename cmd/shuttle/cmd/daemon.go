@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -145,6 +146,37 @@ exits 1 without printing it a second time; shuttle status shows the record.`,
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		var door *observercontract.Door
+		var doorListener *net.UnixListener
+		if cfg != nil && holdsNotebooks(cfg) {
+			// Bound in the start, and before the weft block as its listener is
+			// bound before Restart, so a door that cannot take its socket ends
+			// the start before the queue is touched, rather than being a silent
+			// absence callers discover one by one.
+			listener, err := observercontract.ListenDoor(config.ObserverSocket())
+			if err != nil {
+				return err
+			}
+			defer listener.Close()
+			home, err := config.Home()
+			if err != nil {
+				return err
+			}
+			doorListener = listener
+			door = &observercontract.Door{
+				Notebook: func(identity observercontract.Identity) (observercontract.Held, error) {
+					return runner.HeldNotebook(home, cfg, identity)
+				},
+				Release: func(entry *observercontract.Entry, observation *observercontract.Assessment, requestID string) observercontract.DoorRelease {
+					return runner.ReleaseObserved(cfg, entry, observation, requestID)
+				},
+				Push: func(ctx context.Context, identity observercontract.Identity) (string, error) {
+					return runner.PushHeldNotebook(ctx, home, cfg, identity)
+				},
+				Operator: doorOperator(),
+				Log:      logger,
+			}
+		}
 		if cfg != nil && cfg.Weft.Listen != "" {
 			// Bound before Restart, which can spawn segments, so a daemon that
 			// cannot take its address ends its start before touching the queue.
@@ -154,7 +186,7 @@ exits 1 without printing it a second time; shuttle status shows the record.`,
 				return err
 			}
 			defer listener.Close()
-			token, err := cfg.WeftToken()
+			token, err := weftToken(cfg)
 			if err != nil {
 				return fmt.Errorf("weft token: %w", err)
 			}
@@ -186,35 +218,10 @@ exits 1 without printing it a second time; shuttle status shows the record.`,
 			logger.Printf("weft service listening on %s", cfg.Weft.Listen)
 		}
 		var doorErr <-chan error
-		if cfg != nil && holdsNotebooks(cfg) {
-			// Bound in the start like the weft listener, so a door that
-			// cannot take its socket is a start failure rather than a silent
-			// absence callers discover one by one.
-			listener, err := observercontract.ListenDoor(config.ObserverSocket())
-			if err != nil {
-				return err
-			}
-			defer listener.Close()
-			home, err := config.Home()
-			if err != nil {
-				return err
-			}
-			door := observercontract.Door{
-				Notebook: func(identity observercontract.Identity) (observercontract.Held, error) {
-					return runner.HeldNotebook(home, cfg, identity)
-				},
-				Release: func(entry *observercontract.Entry, observation *observercontract.Assessment, requestID string) observercontract.DoorRelease {
-					return runner.ReleaseObserved(cfg, entry, observation, requestID)
-				},
-				Push: func(ctx context.Context, identity observercontract.Identity) (string, error) {
-					return runner.PushHeldNotebook(ctx, home, cfg, identity)
-				},
-				Operator: doorOperator(),
-				Log:      logger,
-			}
+		if door != nil {
 			ch := make(chan error, 1)
 			doorErr = ch
-			go func() { ch <- door.Serve(ctx, listener) }()
+			go func() { ch <- door.Serve(ctx, doorListener) }()
 		}
 		if err := clearStartFailure(); err != nil {
 			logger.Printf("start failure record: %v", err)
