@@ -212,6 +212,14 @@ email"; `config.json` says to whom. A prompt cannot change where mail goes.
 }
 ```
 
+`limits` is the §5 step 5 gate, counted from midnight in the scheduler's zone: a
+slot past either limit is `skipped` with `skip_reason = limit`. The sample values fit
+daily agents. An hourly agent (`agents/ghostwheel-ops`) has up to 24 slots a day,
+since a fall-back day's repeated hour fires once (§5), and manual runs count against
+the same cap, so it needs `daily_runs_per_agent` of at least 24 plus the manual runs
+expected. `daily_spend_usd` is estate-wide, so it needs headroom for the hourly
+agent's runs, up to 24 times its `max_budget_usd`, beside every other agent's.
+
 `export.destination` is where `shuttle state export` copies the run state, an
 absolute path to a mounted share; unset, `shuttle install daemon` installs no
 export job. The export never creates it, so an unmounted share fails the export

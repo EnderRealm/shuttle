@@ -1,0 +1,26 @@
+{
+  "name": "ghostwheel-ops",
+  "description": "Hourly reading of the Ghostwheel ops observer's standing questions against collected evidence",
+  "runtime": {
+    "kind": "claude",
+    "auth": "subscription",
+    "model": "sonnet",
+    "max_turns": 20,
+    "max_budget_usd": 1.50,
+    "timeout_seconds": 900,
+    "tools": ["Read", "Glob", "Grep", "Write"]
+  },
+  "triggers": [
+    { "kind": "cron", "expression": "0 * * * *", "timezone": "America/Los_Angeles" }
+  ],
+  "window": "rolling-24h",
+  "inputs": [],
+  "observer": { "config": "ops" },
+  "outputs": {
+    "file": { "dir": "ghostwheel-ops", "max": 1 }
+  },
+  "sandbox": {
+    "kind": "srt",
+    "allowed_domains": []
+  }
+}

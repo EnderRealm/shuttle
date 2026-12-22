@@ -108,11 +108,46 @@ func TestLoadRepoHarnessAgent(t *testing.T) {
 	}
 }
 
+func TestLoadRepoGhostwheelOpsAgent(t *testing.T) {
+	def, err := Load(filepath.Join("..", "..", "agents", "ghostwheel-ops"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	m := def.Manifest
+	if len(m.Triggers) != 1 || m.Triggers[0] != (Trigger{Kind: triggerKindCron, Expression: "0 * * * *", Timezone: "America/Los_Angeles"}) {
+		t.Errorf("triggers = %+v, want one cron every hour America/Los_Angeles", m.Triggers)
+	}
+	if m.Observer == nil || m.Observer.Config != "ops" {
+		t.Errorf("observer = %+v, want config ops", m.Observer)
+	}
+	if got := def.WindowKind(); got != provider.WindowRolling24h {
+		t.Errorf("WindowKind = %q, want %q", got, provider.WindowRolling24h)
+	}
+	if len(m.Inputs) != 0 {
+		t.Errorf("inputs = %+v, want none", m.Inputs)
+	}
+	if m.Outputs.Email != nil {
+		t.Errorf("outputs.email = %+v, want none", m.Outputs.Email)
+	}
+	if m.Outputs.File == nil || *m.Outputs.File != (FileOutput{Dir: "ghostwheel-ops", Max: 1}) {
+		t.Errorf("outputs.file = %+v, want dir ghostwheel-ops, max 1", m.Outputs.File)
+	}
+}
+
+func TestHarnessWorkedExampleValidates(t *testing.T) {
+	checkWorkedExample(t, "harness")
+}
+
+func TestGhostwheelOpsWorkedExampleValidates(t *testing.T) {
+	checkWorkedExample(t, "ghostwheel-ops")
+}
+
 // The prompt's worked example is the only statement of the payload shapes the
 // model sees, and one refused item loses the whole run, so it is held to the
 // validators a run's output meets.
-func TestHarnessWorkedExampleValidates(t *testing.T) {
-	def, err := Load(filepath.Join("..", "..", "agents", "harness"))
+func checkWorkedExample(t *testing.T, agent string) {
+	t.Helper()
+	def, err := Load(filepath.Join("..", "..", "agents", agent))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
