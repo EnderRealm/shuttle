@@ -154,6 +154,12 @@ single path segment; `sandbox.kind` is `srt` (there is no `none`; running withou
 sandbox is `shuttle run --unsafe-no-sandbox`, a CLI flag for debugging, never a
 manifest value).
 
+An optional top-level `window` names the kind the run's window resolves as (§8.1):
+`previous-day` or `rolling-24h`; absent is `previous-day`. It sets the window the run
+contract states, an observer's collector is asked for, and the report file is named
+after (§9.2); an input provider's `args.window` still sets its own document's window.
+An agent with a `report` trigger has no window and refuses the key.
+
 A `report` trigger takes no expression or timezone and is the agent's only trigger: the
 agent (`agents/groomer`) runs for a snag report once the weft service has filed it, never
 on a clock, so the scheduler passes it over and its run has no window and runs in UTC. It
@@ -696,6 +702,13 @@ the agent's timezone that ends at or before the slot's date. A 04:30 slot on
 04:30 slot still reports 2026-09-01. Phase 2's roll-ups add `previous-week`,
 `previous-month` and `previous-year` with the same rule.
 
+`rolling-24h` is the 24 hours ending at the slot, `[slot - 24h, slot)`, for an agent
+that runs more than once a day (the hourly ghostwheel ops observer): each run reads its
+own span instead of every run of a day re-reading the same calendar day. It is an
+absolute 24 hours, so a DST night is not 23 or 25. Its label is the slot in the agent's
+zone with its offset, `2026-09-02T1000-0700`: distinct per slot, the repeated hour of a
+fall-back night included, and colon-free because it names a file.
+
 ### 8.2 `loom-sessions`
 
 Opens `<loom_home>/summaries.db` read-only (`mode=ro`, `busy_timeout(2000)`, the
@@ -805,8 +818,9 @@ single-column layout, system font stack, the report's H1 as the headline, a foot
 naming the run id and cost) plus the markdown as the text part. Sent per §10.
 
 `file`: `report.md` copied to `~/.shuttle/reports/<dir>/<label>.md` where `label`
-is the window label (`2026-09-01`), overwriting a previous attempt for the same slot
-(a re-run replaces, it does not sibling). The reports repo is committed after each
+is the window label (`2026-09-01`, or `2026-09-02T1000-0700` for `rolling-24h`),
+overwriting a previous attempt for the same slot (a re-run replaces, it does not
+sibling). The reports repo is committed after each
 apply with the subject `daily 2026-09-01 (<run-id>)`, one commit per run, exactly as
 loom's knowledge store commits one record per write. A commit failure is logged and
 does not fail the run.

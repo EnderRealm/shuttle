@@ -936,12 +936,13 @@ func (p *Pipeline) ReconcileObserverActions(ctx context.Context, def *agentdef.D
 	if retained.Observer == nil {
 		return fmt.Errorf("run %s is not an observer run", row.ID)
 	}
-	// The report is prepared and delivered under the capabilities and the
+	// The report is prepared and delivered under the capabilities, window and
 	// --no-deliver choice the run retained, as a delivery retry is, not
 	// whatever the definition says now.
 	retainedDef := *def
 	retainedDef.Manifest.Outputs = retained.Outputs
 	retainedDef.Manifest.Observer = &agentdef.Observer{Config: retained.Observer.Config}
+	retainedDef.Manifest.Window = retained.Window
 	registration, err := observerRegistration(p.Config, &retainedDef)
 	if err != nil {
 		return err
@@ -997,7 +998,7 @@ func (p *Pipeline) ReconcileObserverActions(ctx context.Context, def *agentdef.D
 	if err != nil {
 		return fmt.Errorf("retained run.json slot %q: %w", retained.Slot, err)
 	}
-	window, err := provider.Resolve(provider.WindowPreviousDay, slot, loc)
+	window, err := provider.Resolve(retainedDef.WindowKind(), slot, loc)
 	if err != nil {
 		return err
 	}

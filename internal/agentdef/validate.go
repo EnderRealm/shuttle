@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"shuttle/internal/provider"
 )
 
 const (
@@ -63,6 +65,9 @@ func (m *Manifest) validate(dirName string) error {
 	if err := m.validateReport(onReport); err != nil {
 		return err
 	}
+	if m.Window != "" && !slices.Contains(provider.WindowKinds, m.Window) {
+		return fmt.Errorf("window: %q is not a window kind (kinds: %s)", m.Window, strings.Join(provider.WindowKinds, ", "))
+	}
 	for i, in := range m.Inputs {
 		if !slices.Contains(AllowedProviders, in.Provider) {
 			return fmt.Errorf("inputs[%d].provider: %q is not a registered provider (registered: %s)",
@@ -104,6 +109,8 @@ func (m *Manifest) validateReport(onReport bool) error {
 		return fmt.Errorf("inputs: an agent with a %q trigger reads the report the harness writes, not input providers", TriggerKindReport)
 	case m.Observer != nil:
 		return fmt.Errorf("observer: an agent with a %q trigger is not an observer", TriggerKindReport)
+	case m.Window != "":
+		return fmt.Errorf("window: an agent with a %q trigger covers the report it is handed and has no window", TriggerKindReport)
 	}
 	return nil
 }

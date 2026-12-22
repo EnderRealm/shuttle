@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"shuttle/internal/observer"
+	"shuttle/internal/provider"
 )
 
 const validManifest = `{
@@ -397,6 +398,64 @@ func TestLoadObserverRefusesProviderInputsAndInvalidRegistrationNames(t *testing
 	if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "observer.config") {
 		t.Fatalf("registration name error = %v", err)
 	}
+}
+
+func TestLoadWindow(t *testing.T) {
+	t.Run("absent is previous-day", func(t *testing.T) {
+		def, err := Load(writeAgent(t, t.TempDir(), "daily", validManifest, "body\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := def.WindowKind(); got != provider.WindowPreviousDay {
+			t.Fatalf("WindowKind = %q, want %q", got, provider.WindowPreviousDay)
+		}
+	})
+	t.Run("rolling-24h", func(t *testing.T) {
+		manifest := replace(t, `"name": "daily",`, `"name": "daily", "window": "rolling-24h",`)
+		def, err := Load(writeAgent(t, t.TempDir(), "daily", manifest, "body\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := def.WindowKind(); got != provider.WindowRolling24h {
+			t.Fatalf("WindowKind = %q, want %q", got, provider.WindowRolling24h)
+		}
+	})
+	t.Run("unknown kind", func(t *testing.T) {
+		manifest := replace(t, `"name": "daily",`, `"name": "daily", "window": "previous-week",`)
+		_, err := Load(writeAgent(t, t.TempDir(), "daily", manifest, "body\n"))
+		if err == nil || !strings.Contains(err.Error(), "window") || !strings.Contains(err.Error(), "previous-week") {
+			t.Fatalf("err = %v, want one naming window and the kind", err)
+		}
+	})
+	t.Run("report trigger", func(t *testing.T) {
+		manifest := replace(t, `{ "kind": "cron", "expression": "30 4 * * *", "timezone": "America/Los_Angeles" }`, `{ "kind": "report" }`)
+		for old, new := range map[string]string{
+			`"name": "daily",`: `"name": "daily", "window": "rolling-24h",`,
+			`"inputs": [
+    { "provider": "loom-sessions", "args": { "window": "previous-day" } }
+  ],`: `"inputs": [],`,
+			`"email": { "max": 1 },
+    "file": { "dir": "daily", "max": 1 }`: `"groom": {}`,
+		} {
+			if !strings.Contains(manifest, old) {
+				t.Fatalf("manifest does not contain %q", old)
+			}
+			manifest = strings.Replace(manifest, old, new, 1)
+		}
+		dir := writeAgent(t, t.TempDir(), "daily", manifest, "body\n")
+		_, err := Load(dir)
+		if err == nil || !strings.Contains(err.Error(), "window: an agent with a \"report\" trigger") {
+			t.Fatalf("err = %v, want the report trigger to refuse a window", err)
+		}
+		// The same manifest without the window loads, so the window alone is
+		// what refused it.
+		if err := os.WriteFile(filepath.Join(dir, manifestFile), []byte(strings.Replace(manifest, ` "window": "rolling-24h",`, "", 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(dir); err != nil {
+			t.Fatalf("report agent without a window: %v", err)
+		}
+	})
 }
 
 func TestLoadAll(t *testing.T) {

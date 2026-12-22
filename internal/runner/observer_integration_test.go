@@ -21,6 +21,7 @@ import (
 	"shuttle/internal/ledger"
 	observercontract "shuttle/internal/observer"
 	"shuttle/internal/output"
+	"shuttle/internal/provider"
 )
 
 // notebookFaults are what a held notebook meets only when the process driving
@@ -430,6 +431,88 @@ func observerAgent(f *liveFixture, name string) {
 	f.def.Manifest.Observer = &agentdef.Observer{Config: name}
 	f.def.Manifest.Inputs = nil
 	f.def.Manifest.Outputs = agentdef.Outputs{File: &agentdef.FileOutput{Dir: name, Max: 1}}
+}
+
+// An hourly observer on a rolling window collects the 24 hours ending at each
+// slot, and each slot's report is its own file rather than the next one's
+// overwrite.
+func TestObserverRollingWindowCollectsAndArchivesPerSlot(t *testing.T) {
+	f := newLiveFixture(t, "success")
+	assessment := harnessAssessment(t, "assessment-unprompted.json")
+	fixture := registerObserver(t, f, "fixture", assessment.Identity, []string{}, []*observercontract.Bundle{assessment.Evidence})
+	requestPath := filepath.Join(f.root, "collector-request.json")
+	registration := f.pipeline.Config.Observers["fixture"]
+	registration.Collector = helperCommand(f.root, "collector-request", fixture.evidence, requestPath)
+	f.pipeline.Config.Observers["fixture"] = registration
+	observerAgent(f, "fixture")
+	f.def.Manifest.Triggers = []agentdef.Trigger{{Kind: "cron", Expression: "0 * * * *", Timezone: "UTC"}}
+	f.def.Manifest.Window = provider.WindowRolling24h
+	report := "# Hourly report\n\n" + strings.Repeat("Each hour reads the day that ends at its own slot. ", 5)
+
+	first := f.slot.Truncate(time.Hour)
+	var reports []string
+	for _, slot := range []time.Time{first, first.Add(time.Hour)} {
+		f.slot = slot
+		installObserverModel(t, f, map[string]any{"silent": false, "assessments": []any{}, "actions": []any{}}, report)
+		run := f.claim(t, ledger.TriggerManual)
+		result, err := f.pipeline.Run(context.Background(), f.def, run, Options{})
+		if err != nil {
+			t.Fatalf("slot %s: %v", slot, err)
+		}
+		var request collectorRequest
+		readJSONFixture(t, requestPath, &request)
+		if want := slot.Add(-24 * time.Hour).Format(time.RFC3339); request.Window.Start != want {
+			t.Errorf("slot %s: collector window start = %s, want %s", slot, request.Window.Start, want)
+		}
+		if want := slot.Format(time.RFC3339); request.Window.End != want {
+			t.Errorf("slot %s: collector window end = %s, want %s", slot, request.Window.End, want)
+		}
+		var record runRecord
+		readJSONFixture(t, filepath.Join(result.RunDir, "run.json"), &record)
+		if record.Window != provider.WindowRolling24h {
+			t.Errorf("slot %s: run.json window = %q, want %q", slot, record.Window, provider.WindowRolling24h)
+		}
+		reports = append(reports, filepath.Join(f.root, reportsDir, "fixture", slot.Format("2006-01-02T1504-0700")+".md"))
+	}
+	if reports[0] == reports[1] {
+		t.Fatalf("both slots archive to %s", reports[0])
+	}
+	for _, path := range reports {
+		if _, err := os.Stat(path); err != nil {
+			t.Error(err)
+		}
+	}
+	archived, err := filepath.Glob(filepath.Join(f.root, reportsDir, "fixture", "*.md"))
+	if err != nil || len(archived) != 2 {
+		t.Fatalf("archived reports = %v, %v, want one per slot", archived, err)
+	}
+}
+
+// An observer that names no window kind still collects over the previous
+// calendar day in its zone.
+func TestObserverWithoutWindowCollectsThePreviousDay(t *testing.T) {
+	f := newLiveFixture(t, "success")
+	assessment := harnessAssessment(t, "assessment-unprompted.json")
+	fixture := registerObserver(t, f, "fixture", assessment.Identity, []string{}, []*observercontract.Bundle{assessment.Evidence})
+	requestPath := filepath.Join(f.root, "collector-request.json")
+	registration := f.pipeline.Config.Observers["fixture"]
+	registration.Collector = helperCommand(f.root, "collector-request", fixture.evidence, requestPath)
+	f.pipeline.Config.Observers["fixture"] = registration
+	observerAgent(f, "fixture")
+	installObserverModel(t, f, map[string]any{"silent": true, "assessments": []any{}, "actions": []any{}}, "")
+	run := f.claim(t, ledger.TriggerManual)
+	if _, err := f.pipeline.Run(context.Background(), f.def, run, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var request collectorRequest
+	readJSONFixture(t, requestPath, &request)
+	y, m, d := f.slot.Date()
+	if want := time.Date(y, m, d-1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339); request.Window.Start != want {
+		t.Errorf("collector window start = %s, want %s", request.Window.Start, want)
+	}
+	if want := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Format(time.RFC3339); request.Window.End != want {
+		t.Errorf("collector window end = %s, want %s", request.Window.End, want)
+	}
 }
 
 func TestObserverRunRecordsEachOutcomeDistinctly(t *testing.T) {
@@ -1463,11 +1546,23 @@ func TestObserverRunnerHelper(t *testing.T) {
 	if len(args) == 0 {
 		return
 	}
-	if _, err := io.ReadAll(os.Stdin); err != nil {
+	request, err := io.ReadAll(os.Stdin)
+	if err != nil {
 		os.Exit(81)
 	}
 	mode, args := args[0], args[1:]
 	switch {
+	case mode == "collector-request" && len(args) == 2:
+		// The observed collector that also keeps the request it was sent, so
+		// a test can read the window the harness asked it to collect over.
+		if os.WriteFile(args[1], request, 0o600) != nil {
+			os.Exit(84)
+		}
+		evidence, err := os.ReadFile(args[0])
+		if err != nil {
+			os.Exit(82)
+		}
+		fmt.Printf(`{"status":"observed","evidence":%s,"exploration":"A bounded exploratory note."}`+"\n", evidence)
 	case mode == "collector" && len(args) == 1:
 		evidence, err := os.ReadFile(args[0])
 		if err != nil {

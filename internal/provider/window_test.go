@@ -128,6 +128,92 @@ func TestResolvePreviousDay(t *testing.T) {
 	}
 }
 
+// A rolling window ends at the slot itself, so each hourly run reads its own
+// 24 hours and names its report after the slot that ended them.
+func TestResolveRolling24h(t *testing.T) {
+	la := mustLoad(t, "America/Los_Angeles")
+	cases := []struct {
+		name     string
+		slot     time.Time
+		from, to string
+		label    string
+	}{
+		{
+			name:  "an hourly slot",
+			slot:  time.Date(2026, 9, 2, 10, 0, 0, 0, la),
+			from:  "2026-09-01T10:00:00-07:00",
+			to:    "2026-09-02T10:00:00-07:00",
+			label: "2026-09-02T1000-0700",
+		},
+		{
+			// A slot recorded in UTC resolves, and is labelled, in the agent's zone.
+			name:  "a slot from another zone",
+			slot:  time.Date(2026, 9, 2, 17, 0, 0, 0, time.UTC),
+			from:  "2026-09-01T10:00:00-07:00",
+			to:    "2026-09-02T10:00:00-07:00",
+			label: "2026-09-02T1000-0700",
+		},
+		{
+			// Across spring forward the wall clock moves 25 hours; the window
+			// is still 24.
+			name:  "across spring forward",
+			slot:  time.Date(2026, 3, 8, 10, 0, 0, 0, la),
+			from:  "2026-03-07T09:00:00-08:00",
+			to:    "2026-03-08T10:00:00-07:00",
+			label: "2026-03-08T1000-0700",
+		},
+		{
+			name:  "across fall back",
+			slot:  time.Date(2025, 11, 2, 10, 0, 0, 0, la),
+			from:  "2025-11-01T11:00:00-07:00",
+			to:    "2025-11-02T10:00:00-08:00",
+			label: "2025-11-02T1000-0800",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w, err := Resolve(WindowRolling24h, c.slot, la)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if got := w.From.Format(time.RFC3339); got != c.from {
+				t.Errorf("from = %s, want %s", got, c.from)
+			}
+			if got := w.To.Format(time.RFC3339); got != c.to {
+				t.Errorf("to = %s, want %s", got, c.to)
+			}
+			if w.Label != c.label {
+				t.Errorf("label = %s, want %s", w.Label, c.label)
+			}
+			if got := w.To.Sub(w.From); got != 24*time.Hour {
+				t.Errorf("span = %v, want 24h", got)
+			}
+		})
+	}
+}
+
+// Consecutive hourly slots, including the repeated 01:00 of a fall-back night,
+// name distinct reports.
+func TestRolling24hLabelsAreDistinctPerSlot(t *testing.T) {
+	la := mustLoad(t, "America/Los_Angeles")
+	start := time.Date(2025, 11, 2, 0, 0, 0, 0, la)
+	seen := map[string]time.Time{}
+	for i := 0; i < 4; i++ {
+		slot := start.Add(time.Duration(i) * time.Hour)
+		w, err := Resolve(WindowRolling24h, slot, la)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if prior, ok := seen[w.Label]; ok {
+			t.Fatalf("slots %s and %s share label %s", prior, slot, w.Label)
+		}
+		if strings.ContainsAny(w.Label, ":/") {
+			t.Fatalf("label %q is not a file name segment", w.Label)
+		}
+		seen[w.Label] = slot
+	}
+}
+
 func TestResolveRejectsAnUnknownKind(t *testing.T) {
 	la := mustLoad(t, "America/Los_Angeles")
 	// The roll-up windows are §16's seam: named in the error rather than

@@ -13,6 +13,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/robfig/cron/v3"
+
+	"shuttle/internal/provider"
 )
 
 const (
@@ -47,6 +49,9 @@ type Manifest struct {
 	Outputs     Outputs   `json:"outputs"`
 	Sandbox     Sandbox   `json:"sandbox"`
 	Observer    *Observer `json:"observer,omitempty"`
+	// Window is the kind the run's window resolves as (§8.1); empty is
+	// previous-day.
+	Window string `json:"window,omitempty"`
 }
 
 type Runtime struct {
@@ -192,6 +197,15 @@ func LoadAll(agentsDir string) ([]*Definition, error) {
 // schedule: validation makes a report trigger an agent's only one.
 func (d *Definition) OnReport() bool {
 	return len(d.Manifest.Triggers) == 1 && d.Manifest.Triggers[0].Kind == TriggerKindReport
+}
+
+// WindowKind is the kind the agent's run window resolves as: the manifest's
+// window, or previous-day when it names none.
+func (d *Definition) WindowKind() string {
+	if d.Manifest.Window == "" {
+		return provider.WindowPreviousDay
+	}
+	return d.Manifest.Window
 }
 
 // NextSlot returns the earliest slot strictly after the given time across the

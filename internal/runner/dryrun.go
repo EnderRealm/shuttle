@@ -70,6 +70,7 @@ type runRecord struct {
 	Outputs         agentdef.Outputs `json:"outputs"`
 	Sandbox         agentdef.Sandbox `json:"sandbox"`
 	Observer        *observerRecord  `json:"observer,omitempty"`
+	Window          string           `json:"window,omitempty"`
 	Argv            []string         `json:"argv,omitempty"`
 	PID             int              `json:"pid,omitempty"`
 }
@@ -156,7 +157,7 @@ func prepare(def *agentdef.Definition, slot time.Time, id, trigger string, dryRu
 		if loc, err = time.LoadLocation(def.Manifest.Triggers[0].Timezone); err != nil {
 			return nil, fmt.Errorf("%s: triggers[0].timezone: %w", def.Dir, err)
 		}
-		if day, err = provider.Resolve(provider.WindowPreviousDay, slot, loc); err != nil {
+		if day, err = provider.Resolve(def.WindowKind(), slot, loc); err != nil {
 			return nil, err
 		}
 	}
@@ -179,7 +180,7 @@ func prepare(def *agentdef.Definition, slot time.Time, id, trigger string, dryRu
 			Trigger: trigger, DryRun: dryRun, UnsafeNoSandbox: unsafe, NoDeliver: noDeliver,
 			Paths: cfg.Paths, Runtime: def.Manifest.Runtime,
 			Inputs: def.Manifest.Inputs, Outputs: def.Manifest.Outputs,
-			Sandbox: def.Manifest.Sandbox,
+			Sandbox: def.Manifest.Sandbox, Window: def.Manifest.Window,
 		},
 	}
 	if err := run.writeRecord(); err != nil {
