@@ -25,8 +25,12 @@ func filesystemSpelling(path string) (string, error) {
 	}
 	defer unix.Close(fd)
 	buf := make([]byte, unix.PathMax)
-	if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETPATH, int(uintptr(unsafe.Pointer(&buf[0])))); err != nil {
-		return "", fmt.Errorf("F_GETPATH %s: %w", path, err)
+	// buf is on the goroutine's stack, which the runtime may move. It holds buf
+	// still for the call only where the conversion to uintptr is in the system
+	// call's own argument list; through FcntlInt's int the kernel can write to
+	// where buf was.
+	if _, _, errno := unix.Syscall(unix.SYS_FCNTL, uintptr(fd), unix.F_GETPATH, uintptr(unsafe.Pointer(&buf[0]))); errno != 0 {
+		return "", fmt.Errorf("F_GETPATH %s: %w", path, errno)
 	}
 	if end := bytes.IndexByte(buf, 0); end >= 0 {
 		buf = buf[:end]

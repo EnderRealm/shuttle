@@ -126,6 +126,11 @@ on every ticket summary and gives the reason on every generic ticket, so all of 
 first release of this code. Older clients refuse the keys and the reason, and the builds of the
 sections above are among them.
 
+The rest of what this host serves of §5.9 needs the same client build: a report's `book`, the `book`
+event, and the `book_not_found`, `not_generic` and `not_reopened` codes. This host does not declare the
+`books` capability, which such a build reads as not served, so its absence needs no precondition.
+Declaring it is shuttle/declare-books-capability-d1fd, under the same client build.
+
 **Do not tag the first release carrying them until every client in use reads them:** the desktop
 on both Macs and the iPhone app, each on a build from weft/contract-books-steps-b3bf or later. Such
 a build works against a host with or without them, so that step can finish well ahead of the tag.
@@ -146,6 +151,52 @@ Such a build works against a host with or without them, so that step can finish 
 tag. weft's `docs/upgrade-runbook.md`, "Serving `report`, `report_moves` and `report_token` (§5.8)",
 is the rollout, and the same order holds for a `make install` of this code. Do not roll a client
 back past that build afterwards.
+
+### Precondition for a release that declares `notebook`
+
+The `notebook` capability, its `observer_not_found`, `notebook_entry_not_found` and
+`notebook_entry_retired` codes and the `notebook` event (weft-service/v2 §5.7) are such values too.
+This host declares the capability on every build, `not_served` where no observer registration holds a
+notebook, so holding none does not lift the condition. Older clients refuse the id, the codes and the
+event.
+
+**v0.5.0 was the first release carrying them (shuttle/serve-observer-s-2cd4), so the condition holds
+now for every client that connects:** the desktop on both Macs and the iPhone app, each on a build from
+weft/contract-observer-s-a050 or later. Update a client from before it before connecting it, and do
+not roll one back past that build. weft's `docs/upgrade-runbook.md`, "Serving `notebook` (§5.7)", is
+the rollout.
+
+### Precondition for a release that declares `project_bind`
+
+The `project_bind` capability and its `project_not_unbound`, `no_origin`, `restart_blocked` and
+`bind_failed` codes (weft-service/v2 §5.10) are such values too. This host always declares the
+capability, and serves it. Older clients refuse the id and the codes.
+
+**v0.5.0 was the first release carrying them (shuttle/serve-bind-action-1abf), so the condition holds
+now for every client that connects:** the desktop on both Macs and the iPhone app, each on a build from
+weft/contract-add-bind-c832 or later. Update a client from before it before connecting it, and do not
+roll one back past that build. weft's runbook has no section for it; the rollout is in the contract's
+§5.10.
+
+### Precondition for the first release that serves `verification`
+
+`verification` on a run's `verify` stage row and on its `stage` event (weft-service/v2 §8.4) is the
+next such value, from shuttle/serve-weft-run-fb12. This host serves the key only where the worker
+reported it, so it reaches clients once `weft-worker` is a build from weft/prepare-record-one-8456 or
+later. Clients from before that ticket refuse the key.
+
+Such a worker needs this host too: an older host refuses the worker's `stage` event as carrying an
+undeclared key, and the segment ends as a protocol failure. `min_worker_version` is only a floor, so
+nothing checks this. **Update in this order:**
+
+1. Every client in use, the desktop on both Macs and the iPhone app, to a build from
+   weft/prepare-record-one-8456 or later. Such a build works against a host with or without the key,
+   so this step can finish well ahead of the tag.
+2. The host, to the first release carrying shuttle/serve-weft-run-fb12.
+3. `weft-worker`, to a build from weft/prepare-record-one-8456 or later.
+
+The same order holds for a `make install` of this code. Do not roll a client back past that build
+afterwards, or the host back past step 2 while such a worker is installed.
 
 ## Releases are the deploy channel
 
