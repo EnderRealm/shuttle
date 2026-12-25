@@ -11,6 +11,7 @@ import (
 	"github.com/EnderRealm/ticket/v8/pkg/ticket"
 
 	"shuttle/internal/ledger"
+	"shuttle/internal/provider/tkconfig"
 )
 
 var ticketEdit = regexp.MustCompile(`^/v2/tickets/([^/]+)/([^/]+)/edit$`)
@@ -58,9 +59,17 @@ func (s *Service) handleTicketEdit(w http.ResponseWriter, r *http.Request, proje
 // lock and answered with the ticket as GET reads it afterwards. write reports
 // whether it wrote. The stored report the ticket came from is read here,
 // outside the ledger transaction write runs in; no write changes which report
-// that is.
+// that is. On a hosted machine every one of them is refused: they write the
+// local store.
 func (s *Service) writeTicket(project, slug string, write func(tx *ledger.WeftTx, c *catalog, id string) (bool, error)) (v2Commit, error) {
 	id := project + "/" + slug
+	tk, err := tkconfig.Load(s.cfg.Paths.TKConfig)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tk.LocalTicketsRoot(); err != nil {
+		return refused("capability_not_served", "%s was not written on host %s: %v", id, s.hostID, err), nil
+	}
 	c, err := s.clientCatalog()
 	if err != nil {
 		return nil, err

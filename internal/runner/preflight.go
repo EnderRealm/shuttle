@@ -21,6 +21,7 @@ import (
 	"shuttle/internal/provider/tkconfig"
 	"shuttle/internal/runtime/claude"
 	"shuttle/internal/sandbox"
+	"shuttle/internal/tkclient"
 )
 
 // CheckError identifies the requirement that refused a run before model spend.
@@ -158,8 +159,14 @@ func (p Preflight) Check(ctx context.Context, def *agentdef.Definition, runDir s
 				if err != nil {
 					return err
 				}
-				if err := directory(cfg.CentralRoot); err != nil {
-					return err
+				if !cfg.Hosted() {
+					if err := directory(cfg.CentralRoot); err != nil {
+						return err
+					}
+				} else if in.Provider == "tk-tickets" {
+					if _, err := tkclient.New(cfg).Status(ctx); err != nil {
+						return err
+					}
 				}
 				if in.Provider == "git-log" {
 					_, err = exec.LookPath("git")

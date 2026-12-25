@@ -442,6 +442,9 @@ func loadWeftEntries(q querier, where string, args ...any) ([]*WeftEntry, error)
 	return out, nil
 }
 
+// WeftEntry is one queue entry, sql.ErrNoRows when the host holds none by id.
+func (s *Store) WeftEntry(id string) (*WeftEntry, error) { return weftEntry(s.db, id) }
+
 func weftEntry(q querier, id string) (*WeftEntry, error) {
 	entries, err := loadWeftEntries(q, `id=?`, id)
 	if err != nil {
@@ -1258,6 +1261,10 @@ type WeftDispatch struct {
 	// set with them: what keeps a landed run's waiting cleanup (§6.8).
 	Failed      func(ticket string) bool
 	TrialFailed func(store, ticket string) bool
+	// TrialOnly is a pass that holds no read of the host catalog: it takes the
+	// trial entries alone, which are judged against their own stores, and
+	// leaves every other as it is for the next pass that has read tk.
+	TrialOnly bool
 }
 
 // Dispatch walks the waiting entries in position order (§6.3). One whose
@@ -1284,6 +1291,9 @@ func (t *WeftTx) Dispatch(d WeftDispatch) error {
 	}
 	var settled []string
 	for _, e := range entries {
+		if d.TrialOnly && e.Trial.Checkout == "" {
+			continue
+		}
 		invalid, err := t.dispatchEntry(e, d, paused, &c)
 		if err != nil {
 			return err

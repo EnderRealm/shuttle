@@ -235,8 +235,12 @@ func validateObserverTickets(tickets *config.ObserverTickets, tkConfig string) e
 	if !filepath.IsAbs(tkConfig) {
 		return fmt.Errorf("tickets: paths.tk_config %q must be an absolute path to the tk config", tkConfig)
 	}
-	if _, err := tkconfig.Load(tkConfig); err != nil {
+	cfg, err := tkconfig.Load(tkConfig)
+	if err != nil {
 		return fmt.Errorf("tickets: paths.tk_config: %w", err)
+	}
+	if _, err := cfg.LocalTicketsRoot(); err != nil {
+		return fmt.Errorf("tickets: %w", err)
 	}
 	return nil
 }

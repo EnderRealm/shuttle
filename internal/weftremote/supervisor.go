@@ -79,11 +79,11 @@ type Supervisor struct {
 	findKey func(string) (string, error)
 	// settled runs once a segment is settled — reaped, failed or cancelled
 	// before spawn — which is when its slot and reservation are free.
-	settled func()
+	settled func(runID string)
 	// reapDispatch is what a reap commit is settled under: dispatch over a
 	// fresh tk read, so the reaped run is evaluated for host cleanup in that
 	// commit (§6.8). Nil settles under dispatchBase, which cleans nothing.
-	reapDispatch func() ledger.WeftDispatch
+	reapDispatch func(runID string) ledger.WeftDispatch
 	// reapCommitted runs once a reap commit lands, before settled: a ticket
 	// finished between reapDispatch's read and that commit was evaluated
 	// under the stale read, so the dispatch that follows owes the pass.
@@ -133,7 +133,7 @@ func (s *Supervisor) Start(runID string) {
 		s.log.Printf("weft run=%s: %v", runID, err)
 	}
 	if s.settled != nil {
-		s.settled()
+		s.settled(runID)
 	}
 }
 
@@ -698,7 +698,7 @@ func (s *Supervisor) settle(run *ledger.WeftRun, segment ledger.WeftSegment, cla
 	ids := segmentIDs(s.hostID, run.ID, segment, "")
 	d := s.dispatchBase()
 	if s.reapDispatch != nil {
-		d = s.reapDispatch()
+		d = s.reapDispatch(run.ID)
 	}
 	if segment.Kind == ledger.WeftSegmentArchive {
 		s.stateMu.Lock()

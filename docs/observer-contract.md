@@ -447,7 +447,9 @@ the tk projects its notes, reopens, releases and finishes may land in;
 `max_discoveries` caps the tickets one run may create, and `0` refuses
 discoveries outright. When the block is present `paths.tk_config` must be an
 absolute path to a loadable tk config, since the store is opened from its
-`central_root` the way the tk providers open it. A registration without the
+`central_root` the way the tk providers open it. On a machine whose tk config
+names a `server` the block is refused before the run: ticket actions are not
+served there yet. A registration without the
 block applies nothing: every action is retained and refused with the reason
 `ticket output is not configured for this observer`.
 

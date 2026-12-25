@@ -562,6 +562,10 @@ func (s *Service) hostReport(stored *ledger.SnagReport, report snagReport) (*tic
 	if _, ok := tk.Projects[project]; !ok {
 		return nil, "project " + project + " is not on this host"
 	}
+	root, err := tk.LocalTicketsRoot()
+	if err != nil {
+		return nil, err.Error()
+	}
 	if stored.ImageID == "" {
 		picture, err := base64.StdEncoding.DecodeString(report.Picture.Data)
 		if err != nil {
@@ -576,7 +580,7 @@ func (s *Service) hostReport(stored *ledger.SnagReport, report snagReport) (*tic
 		}
 		stored.ImageID, stored.ImageURL = id, link
 	}
-	return ticket.NewMultiStore(tk.TicketsRoot()), ""
+	return ticket.NewMultiStore(root), ""
 }
 
 // fileReport files a new problem as one bug in backlog in the project the

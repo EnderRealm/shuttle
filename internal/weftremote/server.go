@@ -25,6 +25,7 @@ import (
 	"shuttle/internal/config"
 	"shuttle/internal/ledger"
 	"shuttle/internal/observer"
+	"shuttle/internal/tkclient"
 )
 
 const (
@@ -128,6 +129,12 @@ type Service struct {
 	// would decode its picture each time.
 	heldReportsMu sync.Mutex
 	heldReports   map[string]*reportRecord
+	// hostedTK is the client of the tk server tk's config names, nil until a
+	// hosted read, and tkMoved wakes the watch of tk when the server announces
+	// a change, or a trial run leaves the host's entries to it.
+	hostedTKMu sync.Mutex
+	hostedTK   *tkclient.Client
+	tkMoved    chan struct{}
 }
 
 func New(cfg *config.Config, store *ledger.Store, token, home string, logger *log.Logger) (*Service, error) {
@@ -173,14 +180,16 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 		notebooks: newBookNotebooks(), bookPushes: newBookPushes(), bookPushRetry: 15 * time.Second,
 		binds: map[string]chan struct{}{}, reportWake: make(chan struct{}, 1), reportRetry: time.Minute,
 		reportPull: reportPullInterval, groomWake: make(chan struct{}, 1), groomReasons: map[string]string{},
-		heldReports: map[string]*reportRecord{},
+		heldReports: map[string]*reportRecord{}, tkMoved: make(chan struct{}, 1),
 	}
 	// Dispatch spawns segments through the supervisor, under the contract the
 	// worker probe found; each settled segment may free the slot and
 	// reservation a waiting entry needs.
 	s.segments = NewSupervisor(cfg, store, home, logger, &s.stateMu)
-	s.segments.settled = s.dispatch
-	s.segments.reapDispatch = func() ledger.WeftDispatch { return s.cleanupDispatch("reap", s.readCatalog) }
+	s.segments.settled = s.segmentSettled
+	s.segments.reapDispatch = func(runID string) ledger.WeftDispatch {
+		return s.cleanupDispatch("reap", false, func() (bool, error) { return s.trialRun(runID) })
+	}
 	s.segments.reapCommitted = func() { s.cleanupOwed.Store(true) }
 	s.segments.hostID = hostID
 	return s, nil
@@ -221,6 +230,7 @@ func Listen(address string) (net.Listener, error) {
 // Serve answers on listener until ctx is cancelled.
 func (s *Service) Serve(ctx context.Context, listener net.Listener) error {
 	go s.watchCatalog(ctx)
+	go s.followTK(ctx)
 	go s.watchRetention(ctx)
 	go s.pushBooks(ctx)
 	go s.fileReports(ctx)
@@ -395,7 +405,7 @@ func (s *Service) handleTicket(w http.ResponseWriter, id string) {
 }
 
 func (s *Service) catalog(w http.ResponseWriter) (*ticketCatalog, []*ticket.Ticket, map[string]*ticket.Ticket, bool) {
-	catalog, err := loadTickets(s.cfg.Paths.TKConfig)
+	catalog, err := s.loadTickets()
 	if err != nil {
 		s.internal(w, err)
 		return nil, nil, nil, false

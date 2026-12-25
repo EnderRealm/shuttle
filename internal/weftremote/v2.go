@@ -551,7 +551,8 @@ func (s *Service) pruneRetention() error {
 
 // watchCatalog rereads tk on an interval so a change made outside Shuttle —
 // a ticket edited, a project registered or rebound — becomes a catalog event
-// with no client asking (§5.2). Catalog reads run the same sync, so a read
+// with no client asking (§5.2). In hosted mode the tk server's events start a
+// pass too, between ticks. Catalog reads run the same sync, so a read
 // never reports a revision the stream has not carried.
 func (s *Service) watchCatalog(ctx context.Context) {
 	ticker := time.NewTicker(s.catalogPoll)
@@ -562,6 +563,7 @@ func (s *Service) watchCatalog(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-s.tkMoved:
 		}
 		// Each pass also dispatches: it is how a pause lifted from another
 		// process — shuttle resume weft-worker — reaches the queue, and how a

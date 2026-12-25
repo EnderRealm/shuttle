@@ -1,6 +1,8 @@
 package weftremote
 
 import (
+	"context"
+	"fmt"
 	"strings"
 
 	"github.com/EnderRealm/ticket/v8/pkg/ticket"
@@ -8,25 +10,48 @@ import (
 	"shuttle/internal/provider/tkconfig"
 )
 
+// ticketCatalog is what the v1 reads answer from: the local store, or in
+// hosted mode one complete read of the tk server.
 type ticketCatalog struct {
 	config tkconfig.Config
 	store  *ticket.MultiStore
+	snap   *ticket.Snapshot
 }
 
-func loadTickets(configPath string) (*ticketCatalog, error) {
-	cfg, err := tkconfig.Load(configPath)
+// loadTickets opens the tickets for a v1 read, which holds stateMu.
+func (s *Service) loadTickets() (*ticketCatalog, error) {
+	cfg, err := tkconfig.Load(s.cfg.Paths.TKConfig)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Hosted() {
+		ctx, cancel := context.WithTimeout(context.Background(), lockedReadTimeout)
+		defer cancel()
+		snap, err := s.hostedSnapshot(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &ticketCatalog{config: cfg, snap: snap}, nil
 	}
 	return &ticketCatalog{config: cfg, store: ticket.NewMultiStore(cfg.TicketsRoot())}, nil
 }
 
 func (c *ticketCatalog) all() ([]*ticket.Ticket, error) {
+	if c.snap != nil {
+		return c.snap.Tickets, nil
+	}
 	tickets, _, err := c.store.ListWithSkips()
 	return tickets, err
 }
 
 func (c *ticketCatalog) get(id string) (*ticket.Ticket, error) {
+	if c.snap != nil {
+		t, ok := c.snap.Get(id)
+		if !ok {
+			return nil, fmt.Errorf("ticket %s not found", id)
+		}
+		return t, nil
+	}
 	return c.store.Get(id)
 }
 

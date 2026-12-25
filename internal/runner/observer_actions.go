@@ -133,8 +133,10 @@ func (p *Pipeline) applyObserverActions(ctx context.Context, runID, runDir strin
 		if err != nil {
 			return err
 		}
+		if root, err = cfg.LocalTicketsRoot(); err != nil {
+			return err
+		}
 		identity := state.Definition.Identity
-		root = cfg.TicketsRoot()
 		store = ticket.WithSource(ticket.NewMultiStore(root), "observer:"+identity.Domain+"/"+identity.Observer)
 	}
 	// pkg/ticket warns rather than failing over a skipped file; those go to
@@ -662,8 +664,12 @@ func ReleaseObserved(cfg *config.Config, entry *observercontract.Entry, observat
 	if err != nil {
 		return failed("tk config: " + err.Error())
 	}
+	root, err := tk.LocalTicketsRoot()
+	if err != nil {
+		return failed(err.Error())
+	}
 	identity := entry.Identity
-	store := ticket.WithSource(ticket.NewMultiStore(tk.TicketsRoot()), "observer-door:"+identity.Domain+"/"+identity.Observer)
+	store := ticket.WithSource(ticket.NewMultiStore(root), "observer-door:"+identity.Domain+"/"+identity.Observer)
 	t, err := store.Get(action.Ticket)
 	if err != nil {
 		return failed("read ticket: " + err.Error())

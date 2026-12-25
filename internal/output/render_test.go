@@ -201,6 +201,14 @@ func TestAllowHostsWithoutRemote(t *testing.T) {
 	if got := AllowHosts(nil, config); strings.Join(got, ",") != githubHost {
 		t.Errorf("got %v, want just %s", got, githubHost)
 	}
+	// A hosted machine's central_root is a clone tk no longer reads.
+	git(t, store, "remote", "add", "origin", "git@git.example.com:steve/tickets.git")
+	if err := os.WriteFile(config, []byte("server: https://tk.example.com\ncentral_root: "+store+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := AllowHosts(nil, config); strings.Join(got, ",") != githubHost {
+		t.Errorf("hosted: got %v, want just %s", got, githubHost)
+	}
 	missing := filepath.Join(t.TempDir(), "nowhere.yaml")
 	if got := AllowHosts(nil, missing); strings.Join(got, ",") != githubHost {
 		t.Errorf("got %v, want just %s", got, githubHost)

@@ -19,6 +19,7 @@ import (
 
 	"shuttle/internal/provider"
 	"shuttle/internal/provider/tkconfig"
+	"shuttle/internal/tkclient"
 )
 
 const (
@@ -88,7 +89,7 @@ type statusChange struct {
 }
 
 // Run implements provider.Func.
-func Run(_ context.Context, env provider.Env, _ map[string]any, w provider.Window) (json.RawMessage, error) {
+func Run(ctx context.Context, env provider.Env, _ map[string]any, w provider.Window) (json.RawMessage, error) {
 	cfg, err := tkconfig.Load(env.TKConfig)
 	if err != nil {
 		return nil, err
@@ -105,7 +106,13 @@ func Run(_ context.Context, env provider.Env, _ map[string]any, w provider.Windo
 	// Snapshot takes only the store's shared lock, starts no goroutines and
 	// runs no git, so a running `tk serve` is unaffected. A file or namespace
 	// the store could not read is reported in the document, not swallowed.
-	snap, err := ticket.NewMultiStore(cfg.TicketsRoot()).Snapshot()
+	// On a hosted machine the same graph is the tk server's.
+	var snap *ticket.Snapshot
+	if cfg.Hosted() {
+		snap, err = tkclient.New(cfg).Snapshot(ctx)
+	} else {
+		snap, err = ticket.NewMultiStore(cfg.TicketsRoot()).Snapshot()
+	}
 	if err != nil {
 		return nil, err
 	}

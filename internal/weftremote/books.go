@@ -28,9 +28,6 @@ const (
 	bookRevisionField = "book_revision"
 	// bookSchema is the document a book's revision publishes.
 	bookSchema = "book/v1"
-	// machineField is where the tk this host builds against keeps a generic
-	// ticket's machine: among its extra fields.
-	machineField = "machine"
 	// folioReadBound bounds one read of a book's document from Folio.
 	folioReadBound = 10 * time.Second
 	// rootNamespace is tk's Root, which names no project.
@@ -567,7 +564,7 @@ func (c *catalog) bookPage(epic *ticket.Ticket, doc *bookDocument, entries []*he
 			}
 		} else {
 			how, commands = append(how, x.t.How...), append(commands, x.t.Commands...)
-			if m := strings.TrimSpace(x.t.Extra[machineField]); m != "" {
+			if m := strings.TrimSpace(x.t.Machine); m != "" {
 				machine = m
 			}
 		}

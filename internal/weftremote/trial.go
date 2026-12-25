@@ -30,7 +30,9 @@ type launchEnvironment struct {
 // to, its ticket read from the tk store the launch names rather than the host
 // catalog, and each directory canonicalized from its handle. The entry
 // reserves the repository the checkout's canonical path derives, exactly as
-// a registered repository's.
+// a registered repository's. In hosted mode the tk server is asked nothing: the
+// launch dispatches trial entries alone, and an entry of the host catalog
+// waiting beside it keeps its place for the watch's next pass.
 func (s *Service) trialCommit(ticketID, project string, checkout *folderRef, env *launchEnvironment, key string) (v2Commit, error) {
 	var trial ledger.WeftTrial
 	var err error
@@ -45,7 +47,7 @@ func (s *Service) trialCommit(ticketID, project string, checkout *folderRef, env
 			return refusedBy(err), nil
 		}
 	}
-	c, err := s.clientCatalog()
+	c, err := s.bindingCatalog()
 	if err != nil {
 		return nil, err
 	}

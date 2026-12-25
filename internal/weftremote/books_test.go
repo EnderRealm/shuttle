@@ -254,7 +254,7 @@ func TestBookProjectionStepStates(t *testing.T) {
 	b.child("weft/waits-0009", ticket.StatusReady, 2, dependsOn("weft/ready-0008", "the ready step's output"))
 	b.child("weft/groomed-0010", ticket.StatusBacklog, 2)
 	b.child("weft/by-hand-0011", ticket.StatusReady, 2, generic, func(c *ticket.Ticket) {
-		c.How, c.Commands, c.Extra = []string{"Restart it."}, []string{"launchctl kickstart -k gui/501/x"}, map[string]string{machineField: "MacBook"}
+		c.How, c.Commands, c.Machine = []string{"Restart it."}, []string{"launchctl kickstart -k gui/501/x"}, "MacBook"
 	})
 	b.child("weft/event-0012", ticket.StatusBacklog, 2, waitingOn("harness/shuttle/build-everywhere"))
 	b.child("weft/observed-0013", ticket.StatusBacklog, 2, waitingOn("harness/shuttle/installed"))
@@ -419,7 +419,7 @@ func (b *bookHost) warpBook() map[string]any {
 				tk.Commands = append(tk.Commands, line.(string))
 			}
 			if machine, ok := s["machine"].(string); ok {
-				tk.Extra = map[string]string{machineField: machine}
+				tk.Machine = machine
 			}
 			if s["kind"] == kindEvent {
 				tk.Extra = map[string]string{ticket.WaitingOnField: s["entry"].(string)}
@@ -851,10 +851,7 @@ func (s *studio) writeKind(slug string, status ticket.Status, typ ticket.TicketT
 	created := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	tk := &ticket.Ticket{
 		ID: slug, Status: status, Type: typ, Priority: 2, Title: slug, Body: criterionBody,
-		WorkflowKind: kind, How: how, Commands: commands, Created: created, Updated: created,
-	}
-	if machine != "" {
-		tk.Extra = map[string]string{machineField: machine}
+		WorkflowKind: kind, How: how, Commands: commands, Machine: machine, Created: created, Updated: created,
 	}
 	writeTicketIn(s.t, s.central, "weft", tk)
 	return "weft/" + slug

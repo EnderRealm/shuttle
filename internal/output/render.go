@@ -73,7 +73,7 @@ func AllowHosts(extra []string, tkConfigPath string) []string {
 
 func storeRemoteHost(tkConfigPath string) string {
 	cfg, err := tkconfig.Load(tkConfigPath)
-	if err != nil {
+	if err != nil || cfg.Hosted() {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), remoteTimeout)

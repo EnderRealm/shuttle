@@ -906,8 +906,8 @@ func TestHostCleanupSurvivesFinishDuringReap(t *testing.T) {
 	read, finished := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	reapRead := h.service.segments.reapDispatch
-	h.service.segments.reapDispatch = func() ledger.WeftDispatch {
-		d := reapRead()
+	h.service.segments.reapDispatch = func(runID string) ledger.WeftDispatch {
+		d := reapRead(runID)
 		once.Do(func() {
 			close(read)
 			<-finished

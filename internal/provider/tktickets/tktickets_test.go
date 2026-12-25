@@ -16,6 +16,7 @@ import (
 
 	"shuttle/internal/provider"
 	"shuttle/internal/provider/tkconfig"
+	"shuttle/internal/tkclient/tkservertest"
 )
 
 const project = "shuttle"
@@ -521,5 +522,42 @@ func TestMixedNamespacesKeepExactIdentities(t *testing.T) {
 			t.Fatalf("status_changes = %+v, want each qualified ID once, paired with its own namespace's status", doc.StatusChanges)
 		}
 		seen[c.Ticket] = true
+	}
+}
+
+// A hosted machine's document is the one a local read of the same tickets
+// gives, read from the tk server though central_root holds other tickets, and
+// a server that is away fails the provider rather than reporting a quiet day.
+func TestHostedTicketsComeFromTheServer(t *testing.T) {
+	w := testWindow(t)
+	tkConfig := tkHome(t)
+	cfg, err := tkconfig.Load(tkConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inside := w.From.Add(3 * time.Hour)
+	create(t, tkConfig, &ticket.Ticket{
+		ID: project + "/served-0001", Status: ticket.StatusDone, Type: ticket.TypeFeature, Priority: 2, Title: "Served",
+		Notes: []ticket.Note{{Timestamp: inside, Text: "landed"}},
+	}, inside)
+	_, local := run(t, tkConfig)
+
+	server := tkservertest.Start(t, cfg.CentralRoot)
+	config, err := os.ReadFile(tkConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := strings.Replace(string(config), cfg.CentralRoot, filepath.Join(t.TempDir(), "absent"), 1)
+	if err := os.WriteFile(tkConfig, []byte(server.Config()+elsewhere), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, hosted := run(t, tkConfig); !bytes.Equal(hosted, local) || !bytes.Contains(hosted, []byte("served-0001")) {
+		t.Fatalf("hosted document = %s\nwant %s", hosted, local)
+	}
+
+	server.Stop()
+	env := provider.Env{TKConfig: tkConfig, Logger: log.New(&bytes.Buffer{}, "", 0)}
+	if data, err := Run(context.Background(), env, nil, w); err == nil {
+		t.Fatalf("a document with the tk server away: %s", data)
 	}
 }

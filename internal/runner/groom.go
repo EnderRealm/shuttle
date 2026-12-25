@@ -141,6 +141,13 @@ func (p *Pipeline) GroomReport(ctx context.Context, def *agentdef.Definition, re
 	if stored.GroomedAt != "" {
 		return "", fmt.Errorf("report %s was groomed at %s", reportID, stored.GroomedAt)
 	}
+	// Ahead of the claim, so a report waiting on a machine whose tickets are
+	// hosted spends none of its attempts.
+	if tk, err := tkconfig.Load(p.Config.Paths.TKConfig); err == nil {
+		if _, err := tk.LocalTicketsRoot(); err != nil {
+			return "", fmt.Errorf("groom report %s: %w", reportID, err)
+		}
+	}
 	if groomedAt := p.groomedTicket(stored); groomedAt != "" {
 		if err := p.Ledger.RecordSnagReportGroomed(reportID, groomedAt); err != nil {
 			return "", err
@@ -180,7 +187,11 @@ func (p *Pipeline) groomedTicket(stored *ledger.SnagReport) string {
 	if err != nil {
 		return ""
 	}
-	t, err := ticket.NewMultiStore(tk.TicketsRoot()).Get(stored.Ticket)
+	root, err := tk.LocalTicketsRoot()
+	if err != nil {
+		return ""
+	}
+	t, err := ticket.NewMultiStore(root).Get(stored.Ticket)
 	if err != nil || t.Extra[ReportField] != stored.ID || t.Extra[ReportStateField] != ReportStateGroomed {
 		return ""
 	}
@@ -251,7 +262,11 @@ func (p *Pipeline) groom(ctx context.Context, def *agentdef.Definition, row *led
 	if err := directory(repository); err != nil {
 		return false, p.fail(run, row.ID, failure.Preflight, fmt.Errorf("project %s's repository: %w", fields.Project, err), ledger.Result{}, record)
 	}
-	store := ticket.WithSource(ticket.NewMultiStore(tk.TicketsRoot()), def.Name+":"+row.ID)
+	root, err := tk.LocalTicketsRoot()
+	if err != nil {
+		return false, p.fail(run, row.ID, failure.Preflight, err, ledger.Result{}, record)
+	}
+	store := ticket.WithSource(ticket.NewMultiStore(root), def.Name+":"+row.ID)
 	filed, err := store.Get(stored.Ticket)
 	if err == nil {
 		err = groomable(filed, stored.ID)

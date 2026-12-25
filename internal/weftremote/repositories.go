@@ -58,7 +58,7 @@ func (s *Service) handleContinue(w http.ResponseWriter, r *http.Request, reposit
 			if _, err := tx.ContinueRepository(repositoryID, req.Revision); err != nil {
 				return v2Outcome{}, err
 			}
-			if err := tx.Dispatch(s.dispatchConfig(c)); err != nil {
+			if err := s.dispatchCurrent(tx, c); err != nil {
 				return v2Outcome{}, err
 			}
 			repository, err := tx.Repository(repositoryID)

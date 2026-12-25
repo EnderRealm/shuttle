@@ -1,6 +1,7 @@
 package weftremote
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -61,7 +62,10 @@ type catalogProject struct {
 // catalog is one complete tk read: every registered project with its tickets,
 // off one snapshot, and the trial stores read beside it, each once (§11.7).
 type catalog struct {
-	store    *ticket.MultiStore
+	// store is the local store the read was of, nil in hosted mode, where the
+	// read was of the tk server.
+	store *ticket.MultiStore
+	// snap is nil for a bindingCatalog, which holds no tickets.
 	snap     *ticket.Snapshot
 	projects []*catalogProject
 	byName   map[string]*catalogProject
@@ -105,9 +109,22 @@ func (e *incompleteReadError) Error() string {
 // out: every client request reads through clientCatalog, and the watch poll
 // logs them when the set changes.
 func (s *Service) readCatalog() (*catalog, error) {
+	return s.readCatalogWithin(context.Background())
+}
+
+// readCatalogWithin is readCatalog bounded by ctx where the read is of the tk
+// server.
+func (s *Service) readCatalogWithin(ctx context.Context) (*catalog, error) {
 	cfg, err := tkconfig.Load(s.cfg.Paths.TKConfig)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Hosted() {
+		snap, err := s.hostedSnapshot(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return s.catalogOf(cfg, nil, snap)
 	}
 	store := ticket.NewMultiStore(cfg.TicketsRoot())
 	snap, err := store.Snapshot()
@@ -117,10 +134,19 @@ func (s *Service) readCatalog() (*catalog, error) {
 	if problems := snapshotProblems(snap); len(problems) > 0 {
 		return nil, &incompleteReadError{diagnostics: problems}
 	}
+	return s.catalogOf(cfg, store, snap)
+}
+
+// catalogOf is the catalog of cfg's projects with the tickets of snap, a
+// complete read of store, or of the tk server where store is nil. A nil snap
+// is no tickets read: the projects carry their bindings alone.
+func (s *Service) catalogOf(cfg tkconfig.Config, store *ticket.MultiStore, snap *ticket.Snapshot) (*catalog, error) {
 	byNamespace := map[string][]*ticket.Ticket{}
-	for _, t := range snap.Tickets {
-		ns, _ := ticket.ParseNamespacedID(t.ID)
-		byNamespace[ns] = append(byNamespace[ns], t)
+	if snap != nil {
+		for _, t := range snap.Tickets {
+			ns, _ := ticket.ParseNamespacedID(t.ID)
+			byNamespace[ns] = append(byNamespace[ns], t)
+		}
 	}
 	homes := homeDirectories()
 	c := &catalog{store: store, snap: snap, byName: map[string]*catalogProject{}, trials: trialStores{}, readAt: time.Now(),
@@ -132,13 +158,16 @@ func (s *Service) readCatalog() (*catalog, error) {
 		}
 		p := bindProject(name, s.cfg.Weft.Repositories[name], homes)
 		p.tkPath = cfg.Projects[name].Path
-		p.Tickets = byNamespace[name]
-		ticket.SortByStatusPriorityID(p.Tickets)
-		if p.State == projectAvailable && len(p.Tickets) == 0 {
-			p.State = projectEmpty
-		}
-		if p.digest, err = projectDigest(p, snap); err != nil {
-			return nil, err
+		if snap != nil {
+			p.Tickets = byNamespace[name]
+			ticket.SortByStatusPriorityID(p.Tickets)
+			if p.State == projectAvailable && len(p.Tickets) == 0 {
+				p.State = projectEmpty
+			}
+			var err error
+			if p.digest, err = projectDigest(p, snap); err != nil {
+				return nil, err
+			}
 		}
 		c.projects = append(c.projects, p)
 		c.byName[name] = p
@@ -286,7 +315,8 @@ func homeDirectories() []string {
 // projectDigest is what catalog_revision is raised on: the binding, and every
 // ticket's file content with the graph state tk derives for it, so an epic
 // whose child changed elsewhere, or a dep closed in another project, moves the
-// digest of the project that shows it.
+// digest of the project that shows it. So does a claim lapsing, which writes no
+// file.
 func projectDigest(p *catalogProject, snap *ticket.Snapshot) (string, error) {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\n", p.State, p.ReasonCode, p.ReasonDetail, p.Repository)
@@ -303,6 +333,9 @@ func projectDigest(p *catalogProject, snap *ticket.Snapshot) (string, error) {
 			if d, ok := snap.Get(dep); ok {
 				fmt.Fprintf(h, "\x00%s=%s", dep, d.Status)
 			}
+		}
+		if len(claimIneligibility(t)) > 0 {
+			h.Write([]byte("\x00claimed"))
 		}
 		h.Write([]byte{'\n'})
 	}
@@ -393,7 +426,7 @@ func (s *Service) recordBooksTx(tx *ledger.WeftTx, c *catalog) error {
 	if v.entries, err = tx.PendingEntries(); err != nil {
 		return err
 	}
-	frontier := ticket.FrontierOf(c.store, c.store.ListFromSnapshot(c.snap))
+	frontier := c.snap.Frontier()
 	entries := s.notebooks.read()
 	c.books = map[string]*openBook{}
 	for _, epic := range c.snap.Tickets {
@@ -677,7 +710,7 @@ func (v *catalogView) ticketRow(p *catalogProject, t *ticket.Ticket) map[string]
 	if isGeneric(t) {
 		kind = ticket.WorkflowGeneric
 		how, commands = append(how, t.How...), append(commands, t.Commands...)
-		if m := strings.TrimSpace(t.Extra[machineField]); m != "" {
+		if m := strings.TrimSpace(t.Machine); m != "" {
 			machine = m
 		}
 	}
@@ -774,6 +807,10 @@ func (v *catalogView) ineligibility(p *catalogProject, t *ticket.Ticket, runs []
 				break
 			}
 		}
+		// A run's own agent may hold the claim: what the host holds says more.
+		if len(reasons) == 0 {
+			reasons = append(reasons, claimIneligibility(t)...)
+		}
 	}
 	if p.State == projectUnavailable {
 		add("project_unavailable", p.ReasonDetail)
@@ -830,6 +867,20 @@ func tkIneligibility(snap *ticket.Snapshot, t *ticket.Ticket) []map[string]any {
 	return reasons
 }
 
+// claimIneligibility is what a live tk claim says against starting a run on
+// the ticket: tk's ready and frontier leave a claimed ticket out. The code is
+// the nearest the contract declares, since clients refuse one it does not. It
+// is held against a new launch or frontier entry alone: an answer, resume or
+// fresh entry continues a run whose own agent may hold the claim.
+func claimIneligibility(t *ticket.Ticket) []map[string]any {
+	c := ticket.ReportClaim(t, time.Now())
+	if c == nil || !c.Live {
+		return nil
+	}
+	return []map[string]any{{"code": "run_in_flight",
+		"detail": fmt.Sprintf("%s on %s holds a tk claim on it until %s", c.Owner, c.Machine, formatTime(c.Expires))}}
+}
+
 // tkEligibility is tk's reasons with the project's unavailability: what a
 // launch is refused ticket_not_eligible for, and dispatch invalidates on.
 func tkEligibility(snap *ticket.Snapshot, p *catalogProject, t *ticket.Ticket) []map[string]any {
@@ -845,7 +896,7 @@ func tkEligibility(snap *ticket.Snapshot, p *catalogProject, t *ticket.Ticket) [
 // admissible subset in the same order.
 func (v *catalogView) frontier(p *catalogProject) ([]map[string]any, []string) {
 	var mine []*ticket.Ticket
-	for _, t := range ticket.FrontierOf(v.store, v.store.ListFromSnapshot(v.snap)) {
+	for _, t := range v.snap.Frontier() {
 		if ns, _ := ticket.ParseNamespacedID(t.ID); ns == p.Name {
 			mine = append(mine, t)
 		}

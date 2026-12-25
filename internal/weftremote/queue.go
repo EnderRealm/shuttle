@@ -1,6 +1,7 @@
 package weftremote
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -267,9 +268,11 @@ func decodeV2(body []byte, dst any, keys ...string) error {
 // dispatchConfig is dispatch against one tk read: entries are revalidated
 // against it, runs are minted pending their landing while it is served, and
 // while cleanup is served a retained run whose ticket it reads finished — a
-// trial run's, in its own store — is cleaned by the host (§6.8, §11.7).
+// trial run's, in its own store — is cleaned by the host (§6.8, §11.7). Over a
+// bindingCatalog, which holds no tickets, it dispatches trial entries alone.
 func (s *Service) dispatchConfig(c *catalog) ledger.WeftDispatch {
 	d := s.segments.dispatchBase()
+	d.TrialOnly = c.snap == nil
 	d.Check = s.entryCheck(c)
 	if s.served("cleanup") {
 		d.Finished, d.TrialFinished = c.finished, c.trials.finished
@@ -278,22 +281,48 @@ func (s *Service) dispatchConfig(c *catalog) ledger.WeftDispatch {
 	return d
 }
 
-// cleanupDispatch is dispatchConfig over a fresh tk read through read —
-// clientCatalog for a client request, readCatalog otherwise — for a commit
-// that may make a retained run qualify for host-started cleanup (§6.8) and has
-// no read of its own. While cleanup is not served nothing is read. Either way the
-// dispatch base, which cleans nothing, is answered; a read that fails is
-// logged against what and owes the next dispatch's pass over every retained
-// run, which is how the run this commit could not evaluate is reached.
-func (s *Service) cleanupDispatch(what string, read func() (*catalog, error)) ledger.WeftDispatch {
+// dispatchCurrent is a commit's dispatch, after c was read outside the lock it
+// runs under: against c as tk reads now (currentCatalog).
+func (s *Service) dispatchCurrent(tx *ledger.WeftTx, c *catalog) error {
+	c, err := s.currentCatalog(c)
+	if err != nil {
+		return err
+	}
+	return tx.Dispatch(s.dispatchConfig(c))
+}
+
+// cleanupDispatch is dispatchConfig over a fresh tk read, for a commit that may
+// make a retained run qualify for host-started cleanup (§6.8) and has no read
+// of its own. Where trial says the run is a trial's, only its own store can
+// make it qualify and the read is readBindings. A client's command logs the
+// projects the read leaves out, as clientCatalog does. While cleanup is not
+// served nothing is read. Either way the dispatch base, which cleans nothing, is
+// answered; a read that fails, or that the tk server does not answer in
+// cleanupReadTimeout, is logged against what and owes the next dispatch's pass
+// over every retained run, which is how the run this commit could not evaluate
+// is reached.
+func (s *Service) cleanupDispatch(what string, client bool, trial func() (bool, error)) ledger.WeftDispatch {
 	if !s.served("cleanup") {
 		return s.segments.dispatchBase()
 	}
-	c, err := read()
+	own, err := trial()
+	var c *catalog
+	switch {
+	case err != nil:
+	case own:
+		c, err = s.readBindings()
+	default:
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupReadTimeout)
+		defer cancel()
+		c, err = s.readCatalogWithin(ctx)
+	}
 	if err != nil {
 		s.cleanupOwed.Store(true)
 		s.log.Printf("weft cleanup host=%s: %s evaluated no run for host cleanup, tk could not be read; the next dispatch owes the pass: %v", s.hostID, what, err)
 		return s.segments.dispatchBase()
+	}
+	if client {
+		s.logLeftOut(c)
 	}
 	return s.dispatchConfig(c)
 }
@@ -343,7 +372,11 @@ func (s *Service) entryCheck(c *catalog) func(*ledger.WeftEntry) (string, string
 		if !ok {
 			return ledger.WeftInvalidTicket, e.Ticket + " is no longer in tk"
 		}
-		if reasons := tkEligibility(c.snap, p, t); len(reasons) > 0 {
+		reasons := tkEligibility(c.snap, p, t)
+		if e.Kind == ledger.WeftEntryLaunch || e.Kind == ledger.WeftEntryFrontier {
+			reasons = append(reasons, claimIneligibility(t)...)
+		}
+		if len(reasons) > 0 {
 			return ledger.WeftInvalidTicket, describeIneligible(e.Ticket, reasons)
 		}
 		return "", ""
@@ -397,6 +430,13 @@ func (s *Service) dispatchWith(c *catalog, owed bool) {
 	var changes []ledger.WeftChange
 	s.stateMu.Lock()
 	err := s.store.WeftTx(func(t *ledger.WeftTx) error {
+		now, err := s.currentCatalog(c)
+		if err != nil {
+			return err
+		}
+		if now != c {
+			c, d = now, s.dispatchConfig(now)
+		}
 		if turned {
 			if err := t.EndFinishedParked(nil, c.finished, c.trials.finished); err != nil {
 				return err
@@ -562,24 +602,20 @@ func (s *Service) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
-		p := c.byName[project]
-		if p == nil {
-			return refused("project_not_found", "%s is not registered on host %s", project, s.hostID), nil
-		}
-		t, ok := c.snap.Get(req.Ticket)
-		if !ok {
-			return refused("ticket_not_found", "%s was not found on host %s", req.Ticket, s.hostID), nil
-		}
-		if reasons := tkEligibility(c.snap, p, t); len(reasons) > 0 {
-			return refused("ticket_not_eligible", "%s", describeIneligible(req.Ticket, reasons)), nil
-		}
-		if p.RepositoryID != *req.RepositoryID {
-			return refused("binding_changed", "project %s is bound to %s (%s), not %s; read the project again",
-				project, p.Repository, p.RepositoryID, *req.RepositoryID), nil
+		if _, err := s.launchProject(c, req.Ticket, *req.RepositoryID); err != nil {
+			return refusedBy(err), nil
 		}
 		return func(tx *ledger.WeftTx) (v2Outcome, error) {
+			c, err := s.currentCatalog(c)
+			if err != nil {
+				return v2Outcome{}, err
+			}
+			p, err := s.launchProject(c, req.Ticket, *req.RepositoryID)
+			if err != nil {
+				return v2Outcome{}, err
+			}
 			a := s.admission(key)
-			a.Kind, a.Ticket, a.Project, a.RepositoryID, a.Repository = ledger.WeftEntryLaunch, t.ID, p.Name, p.RepositoryID, p.Repository
+			a.Kind, a.Ticket, a.Project, a.RepositoryID, a.Repository = ledger.WeftEntryLaunch, req.Ticket, p.Name, p.RepositoryID, p.Repository
 			entry, err := tx.Admit(a)
 			if err != nil {
 				return v2Outcome{}, err
@@ -593,6 +629,28 @@ func (s *Service) handleLaunch(w http.ResponseWriter, r *http.Request) {
 			return v2Outcome{status: http.StatusAccepted, fields: map[string]any{"entry": entry.Resource()}}, nil
 		}, nil
 	})
+}
+
+// launchProject is the project a launch of the ticket runs in, or the refusal
+// of one c does not hold eligible in the repository the client named.
+func (s *Service) launchProject(c *catalog, id, repositoryID string) (*catalogProject, error) {
+	project, _ := ticket.ParseNamespacedID(id)
+	p := c.byName[project]
+	if p == nil {
+		return nil, refusal("project_not_found", "%s is not registered on host %s", project, s.hostID)
+	}
+	t, ok := c.snap.Get(id)
+	if !ok {
+		return nil, refusal("ticket_not_found", "%s was not found on host %s", id, s.hostID)
+	}
+	if reasons := append(tkEligibility(c.snap, p, t), claimIneligibility(t)...); len(reasons) > 0 {
+		return nil, refusal("ticket_not_eligible", "%s", describeIneligible(id, reasons))
+	}
+	if p.RepositoryID != repositoryID {
+		return nil, refusal("binding_changed", "project %s is bound to %s (%s), not %s; read the project again",
+			project, p.Repository, p.RepositoryID, repositoryID)
+	}
+	return p, nil
 }
 
 // frontierForm is why a frontier request names neither or both of a project
@@ -716,9 +774,20 @@ func (s *Service) handleFrontierSubmit(w http.ResponseWriter, r *http.Request) {
 // admitFrontier is the commit of a confirmed frontier of, a project or an
 // epic: one frontier entry per admissible ticket under one selection, each
 // bound to its own project's repository, then dispatch, so tickets that share
-// a repository wait behind its holder.
-func (s *Service) admitFrontier(c *catalog, of string, admissible []string, key string) v2Commit {
+// a repository wait behind its holder. Where tk has moved since the frontier
+// was confirmed, one of its tickets that is no longer on it refuses the whole
+// selection.
+func (s *Service) admitFrontier(confirmed *catalog, of string, admissible []string, key string) v2Commit {
 	return func(tx *ledger.WeftTx) (v2Outcome, error) {
+		c, err := s.currentCatalog(confirmed)
+		if err != nil {
+			return v2Outcome{}, err
+		}
+		if c != confirmed {
+			if err := s.stillOnFrontier(c, of, admissible); err != nil {
+				return v2Outcome{}, err
+			}
+		}
 		items := make([]ledger.WeftAdmission, 0, len(admissible))
 		for _, id := range admissible {
 			ns, _ := ticket.ParseNamespacedID(id)
@@ -743,6 +812,30 @@ func (s *Service) admitFrontier(c *catalog, of string, admissible []string, key 
 		}
 		return v2Outcome{status: http.StatusAccepted, fields: map[string]any{"selection_id": selection, "entries": listed}}, nil
 	}
+}
+
+// stillOnFrontier refuses a selection of of's frontier, as the ledger refuses
+// one its own guard finds moved, where c no longer holds one of its tickets on
+// tk's frontier and eligible.
+func (s *Service) stillOnFrontier(c *catalog, of string, selected []string) error {
+	onFrontier := map[string]*ticket.Ticket{}
+	for _, t := range c.snap.Frontier() {
+		onFrontier[t.ID] = t
+	}
+	for _, id := range selected {
+		ns, _ := ticket.ParseNamespacedID(id)
+		p, t := c.byName[ns], onFrontier[id]
+		detail := ""
+		if p == nil || t == nil {
+			detail = id + " is no longer on it"
+		} else if reasons := tkEligibility(c.snap, p, t); len(reasons) > 0 {
+			detail = describeIneligible(id, reasons)
+		}
+		if detail != "" {
+			return refusal("revision_conflict", "the frontier of %s changed since the preview: %s. Preview again and confirm what is shown", of, detail)
+		}
+	}
+	return nil
 }
 
 func queueResource(q *ledger.WeftQueue) map[string]any {
@@ -777,7 +870,7 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request, entryID s
 		if !validProtocolID(entryID) {
 			return refused("entry_not_found", "%s is not a queue entry on host %s", entryID, s.hostID), nil
 		}
-		d := s.cleanupDispatch("cancel", s.clientCatalog)
+		d := s.cleanupDispatch("cancel", true, func() (bool, error) { return s.trialEntry(entryID) })
 		return func(tx *ledger.WeftTx) (v2Outcome, error) {
 			entry, err := tx.CancelEntry(entryID, req.Revision)
 			if err != nil {
@@ -889,7 +982,7 @@ func (s *Service) handleCapacity(w http.ResponseWriter, r *http.Request) {
 			if err := tx.SetCapacity(req.Cap, req.Revision); err != nil {
 				return v2Outcome{}, err
 			}
-			if err := tx.Dispatch(s.dispatchConfig(c)); err != nil {
+			if err := s.dispatchCurrent(tx, c); err != nil {
 				return v2Outcome{}, err
 			}
 			q, err := tx.Queue(time.Now().Add(-settledEntryWindow))
@@ -917,7 +1010,7 @@ func (s *Service) handleRunCommand(w http.ResponseWriter, r *http.Request, runID
 			return refused("run_not_found", "%s is not a run on host %s", runID, s.hostID), nil
 		}
 		if command == "stop" {
-			d := s.cleanupDispatch("stop", s.clientCatalog)
+			d := s.cleanupDispatch("stop", true, func() (bool, error) { return s.trialRun(runID) })
 			return func(tx *ledger.WeftTx) (v2Outcome, error) {
 				live, err := tx.StopRun(runID, req.Revision)
 				if err != nil {
@@ -945,7 +1038,7 @@ func (s *Service) handleRunCommand(w http.ResponseWriter, r *http.Request, runID
 				return outcome, nil
 			}, nil
 		}
-		c, err := s.clientCatalog()
+		c, err := s.runCatalog(runID)
 		if err != nil {
 			return nil, err
 		}
@@ -960,7 +1053,7 @@ func (s *Service) handleRunCommand(w http.ResponseWriter, r *http.Request, runID
 			if err != nil {
 				return v2Outcome{}, err
 			}
-			if err := tx.Dispatch(s.dispatchConfig(c)); err != nil {
+			if err := s.dispatchCurrent(tx, c); err != nil {
 				return v2Outcome{}, err
 			}
 			if entry, err = tx.Entry(entry.ID); err != nil {
@@ -1003,7 +1096,7 @@ func (s *Service) answerCommit(body []byte, key, runID string) (v2Commit, error)
 	if !validProtocolID(runID) {
 		return refused("run_not_found", "%s is not a run on host %s", runID, s.hostID), nil
 	}
-	c, err := s.clientCatalog()
+	c, err := s.runCatalog(runID)
 	if err != nil {
 		return nil, err
 	}
@@ -1024,7 +1117,7 @@ func (s *Service) answerCommit(body []byte, key, runID string) (v2Commit, error)
 		if err != nil {
 			return v2Outcome{}, err
 		}
-		if err := tx.Dispatch(s.dispatchConfig(c)); err != nil {
+		if err := s.dispatchCurrent(tx, c); err != nil {
 			return v2Outcome{}, err
 		}
 		if entry, err = tx.Entry(entry.ID); err != nil {
@@ -1068,7 +1161,7 @@ func (s *Service) retainedCommit(body []byte, key, runID, command string) (v2Com
 	if !validProtocolID(runID) {
 		return refused("run_not_found", "%s is not a run on host %s", runID, s.hostID), nil
 	}
-	c, err := s.clientCatalog()
+	c, err := s.runCatalog(runID)
 	if err != nil {
 		return nil, err
 	}
@@ -1083,7 +1176,7 @@ func (s *Service) retainedCommit(body []byte, key, runID, command string) (v2Com
 		if err != nil {
 			return v2Outcome{}, err
 		}
-		if err := tx.Dispatch(s.dispatchConfig(c)); err != nil {
+		if err := s.dispatchCurrent(tx, c); err != nil {
 			return v2Outcome{}, err
 		}
 		if entry, err = tx.Entry(entry.ID); err != nil {

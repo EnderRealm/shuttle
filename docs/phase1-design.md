@@ -668,7 +668,7 @@ exits 0 (0.24 s measured); the Keychain items resolve, the model credential's ch
 named for the config key `runtime.auth` reads (`anthropic.keychain_item` or
 `weft.oauth_keychain_item`); `summaries.db` opens read-only
 and its schema is version 4 or later; `~/.ticket/config.yaml` parses and `central_root`
-exists; the Cloudflare token resolves (delivery is not attempted here), except on a
+exists, or in hosted mode (§8.4) the tk server answers for `tk-tickets`; the Cloudflare token resolves (delivery is not attempted here), except on a
 `--no-deliver` run, which never sends. An auth
 preflight, the §7.4 argv with the prompt `ping`, `--model haiku`, `--max-turns 1` and
 `--tools Read`, with a 60 s timeout and the agent's own credential, runs once per
@@ -749,8 +749,42 @@ missing binary is a provider failure; a `[]` runs array is a valid empty day.
 
 Both read `~/.ticket/config.yaml` directly for `central_root` and the `projects`
 map, because `internal/project` is unimportable from another module. `TK_STORE_ROOT`
-is deliberately not used: it relocates config and state paths and disables the
-watch loops in any `tk serve` that inherits it.
+is deliberately not used on a machine with a local store: it relocates config and
+state paths and disables the watch loops in any `tk serve` that inherits it.
+
+A config that names `server` puts the machine in hosted mode, by tk's own rule:
+its tickets are on that tk server and `central_root` is not read. The server is an
+https URL (http for loopback alone), called with the bearer token in
+`server_token_file`, by default `server-token` beside the config, mode 0600. With
+`TK_STORE_ROOT` set the machine is local whatever the config names, over the
+isolated store it points at, and a trial launch's own store is always read from
+its directory. `internal/tkclient` is the one client of the server's `/api`: it
+asks for the graph's revision on every read, fetches the graph when that has
+moved, and maps the published error kinds to the errors `pkg/ticket` returns for
+the same refusal. There is no fallback to a local store:
+
+- `tk-tickets`, the weft catalog, the v1 ticket reads and admission read the
+  server's graph. A server that cannot be reached is an error, never an empty
+  read. So is an incomplete graph, but to `tk-tickets`, which reports it in its
+  document as it does a local one.
+- The weft service follows the server's event stream, so a change made anywhere is
+  a catalog event when it happens. The stream carries no diff: each event, and each
+  reconnect after a gap, rereads the graph. The five-second pass still runs.
+- An admission or a dispatch asks the server again inside its commit and is judged
+  on the graph as it is then. A live tk claim refuses a launch and invalidates a
+  waiting launch or frontier entry, hosted or not; an answer, resume or fresh
+  start is not held to it, since the run it continues may hold the claim.
+- A trial launch, the folder listing it is picked from, and every later command
+  on the trial run, its reap and its cleanup read the project bindings from the
+  config and the trial's own store, and send the server nothing. They dispatch
+  trial entries alone. An entry of the host catalog that waits is the watch's to
+  dispatch, which a settled trial segment wakes for it.
+- Shuttle's ticket writes are not served there yet: ticket edits, marks, reopens
+  and test results through the weft service, report intake, grooming, and the
+  actions of an observer with a `tickets` scope each fail saying so.
+
+`~/.ticket/state` stays on the machine: `tk-journal` and the mutation log below
+hold what this machine wrote, hosted or not.
 
 Ticket namespaces and repositories are enumerated separately. Root (`_root`) is
 a ticket namespace bound to no repository, and a project registered with no
@@ -764,7 +798,7 @@ action (`link` or `close`), files changed, lines added and removed, branch, and
 `duration_seconds` when present.
 
 `tk-tickets` imports `pkg/ticket`, opens `ticket.NewMultiStore(<central_root>/tickets)`
-and reads one `Snapshot` (skips are reported in the document, not swallowed, with
+and reads one `Snapshot`, or in hosted mode takes the server's (skips are reported in the document, not swallowed, with
 the snapshot's `complete`, the `namespaces` it read in full and its
 `diagnostics`). It emits tickets whose `updated` is in the window with id,
 project, title, status, type, priority, `completed`, and notes added in the
