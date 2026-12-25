@@ -138,7 +138,10 @@ type WeftStage struct {
 	Spend      json.RawMessage
 	Processing sql.NullInt64
 	Tokens     json.RawMessage
-	At         string
+	// Verification is the verification a settled verify stage carries, as its
+	// resource (weft-service/v2 §8.4), or nil.
+	Verification json.RawMessage
+	At           string
 }
 
 // WeftQuestion is a park in either form (§6.5): Questions, a structured
@@ -631,15 +634,15 @@ func (s *Store) recordWeftHello(runID string, segment int, workerRunID, base, cr
 func (s *Store) RecordWeftStage(stage WeftStage) error {
 	return s.withTx(func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`INSERT INTO weft_stages(
-			run_id,segment,stage,occurrence,attempt,backend,state,session,detail,exit_code,turns,spend,processing_ms,tokens,at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			run_id,segment,stage,occurrence,attempt,backend,state,session,detail,exit_code,turns,spend,processing_ms,tokens,verification,at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(run_id,segment,stage,occurrence,attempt) DO UPDATE SET
 			backend=excluded.backend,state=excluded.state,session=excluded.session,detail=excluded.detail,
 			exit_code=excluded.exit_code,turns=excluded.turns,spend=excluded.spend,
-			processing_ms=excluded.processing_ms,tokens=excluded.tokens,at=excluded.at`,
+			processing_ms=excluded.processing_ms,tokens=excluded.tokens,verification=excluded.verification,at=excluded.at`,
 			stage.RunID, stage.Segment, stage.Stage, stage.Occurrence, stage.Attempt,
 			stage.Backend, stage.State, stage.Session, stage.Detail, stage.ExitCode, stage.Turns,
-			nullJSON(stage.Spend), stage.Processing, nullJSON(stage.Tokens), stage.At); err != nil {
+			nullJSON(stage.Spend), stage.Processing, nullJSON(stage.Tokens), nullJSON(stage.Verification), stage.At); err != nil {
 			return err
 		}
 		if err := aggregateWeftSegmentTx(tx, stage.RunID, stage.Segment); err != nil {
@@ -1410,14 +1413,14 @@ func loadWeftChildren(q querier, run *WeftRun) error {
 
 // weftStageColumns is the column list scanWeftStage reads.
 const weftStageColumns = `run_id,segment,stage,occurrence,attempt,backend,state,session,
-	detail,exit_code,turns,spend,processing_ms,tokens,at`
+	detail,exit_code,turns,spend,processing_ms,tokens,verification,at`
 
 func scanWeftStage(sc scanner) (WeftStage, error) {
 	var st WeftStage
-	var spend, tokens sql.NullString
+	var spend, tokens, verification sql.NullString
 	if err := sc.Scan(&st.RunID, &st.Segment, &st.Stage, &st.Occurrence, &st.Attempt,
 		&st.Backend, &st.State, &st.Session, &st.Detail, &st.ExitCode, &st.Turns,
-		&spend, &st.Processing, &tokens, &st.At); err != nil {
+		&spend, &st.Processing, &tokens, &verification, &st.At); err != nil {
 		return st, err
 	}
 	if spend.Valid {
@@ -1425,6 +1428,9 @@ func scanWeftStage(sc scanner) (WeftStage, error) {
 	}
 	if tokens.Valid {
 		st.Tokens = json.RawMessage(tokens.String)
+	}
+	if verification.Valid {
+		st.Verification = json.RawMessage(verification.String)
 	}
 	return st, nil
 }
@@ -1642,7 +1648,7 @@ func appendStageEventTx(tx *sql.Tx, stage WeftStage) error {
 				Session: nullable(stage.Session), Detail: nullable(stage.Detail),
 				ExitCode: nullableInt(stage.ExitCode), Turns: nullableInt(stage.Turns),
 				Spend: rawOrNil(stage.Spend), ProcessingMS: nullableInt(stage.Processing),
-				Tokens: rawOrNil(stage.Tokens), At: stage.At,
+				Tokens: rawOrNil(stage.Tokens), Verification: stage.Verification, At: stage.At,
 			},
 		}
 	})
@@ -1724,21 +1730,24 @@ type stageEventPayload struct {
 	Stage stageEventData `json:"stage"`
 }
 
+// stageEventData is a stage row; verification is absent, never null, from a
+// row that carries none (§8.4).
 type stageEventData struct {
-	Segment      int    `json:"segment"`
-	Stage        string `json:"stage"`
-	Backend      any    `json:"backend"`
-	Occurrence   int    `json:"occurrence"`
-	Attempt      int    `json:"attempt"`
-	State        string `json:"state"`
-	Session      any    `json:"session"`
-	Detail       any    `json:"detail"`
-	ExitCode     any    `json:"exit_code"`
-	Turns        any    `json:"turns"`
-	Spend        any    `json:"spend"`
-	ProcessingMS any    `json:"processing_ms"`
-	Tokens       any    `json:"tokens"`
-	At           string `json:"at"`
+	Segment      int             `json:"segment"`
+	Stage        string          `json:"stage"`
+	Backend      any             `json:"backend"`
+	Occurrence   int             `json:"occurrence"`
+	Attempt      int             `json:"attempt"`
+	State        string          `json:"state"`
+	Session      any             `json:"session"`
+	Detail       any             `json:"detail"`
+	ExitCode     any             `json:"exit_code"`
+	Turns        any             `json:"turns"`
+	Spend        any             `json:"spend"`
+	ProcessingMS any             `json:"processing_ms"`
+	Tokens       any             `json:"tokens"`
+	Verification json.RawMessage `json:"verification,omitempty"`
+	At           string          `json:"at"`
 }
 
 type questionEventPayload struct {

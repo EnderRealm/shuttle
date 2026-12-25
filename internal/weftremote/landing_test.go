@@ -1186,11 +1186,17 @@ func TestHaltedRunMatchesRunHaltedFixture(t *testing.T) {
 	want := fixture.(map[string]any)["run"].(map[string]any)
 	summary := decode(t, fixtureBytes(t, "run-halted.json")).(map[string]any)["run"].(map[string]any)["summary"].(map[string]any)
 	summary["report"].(map[string]any)["ticket"] = id
-	lines := h.halted(id)
-	for _, ev := range lines {
+	// The fixture's run halted before its verify stage, so no row of it
+	// carries a verification.
+	var lines workerLines
+	for _, ev := range h.halted(id) {
+		if ev["stage"] == verifyStage {
+			continue
+		}
 		if ev["event"] == "summarized" {
 			ev["summary"] = summary
 		}
+		lines = append(lines, ev)
 	}
 	h.script(id, 1, lines)
 	run := h.waitReaped(h.waitDispatched(entryOf(h.launch(id, "l-halted"))["entry_id"].(string)))

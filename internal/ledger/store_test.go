@@ -43,7 +43,7 @@ func TestOpenStampsSchemaVersion(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).Scan(&v); err != nil {
 		t.Fatalf("read marker: %v", err)
 	}
-	if v != "15" {
+	if v != "16" {
 		t.Fatalf("marker = %q, want \"15\"", v)
 	}
 }

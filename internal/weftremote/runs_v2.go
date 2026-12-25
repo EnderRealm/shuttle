@@ -126,7 +126,7 @@ func v2Run(run *ledger.WeftRun, store runReader) (map[string]any, error) {
 	}
 	stages := make([]map[string]any, 0, len(run.Stages))
 	for _, stage := range run.Stages {
-		stages = append(stages, stageResource(stage))
+		stages = append(stages, v2Stage(stage))
 	}
 	// Liveness is the running segment's: a parked or ended run has no
 	// attempt to be stalled in (§8.3).
@@ -156,6 +156,16 @@ func v2Run(run *ledger.WeftRun, store runReader) (map[string]any, error) {
 		"liveness": liveness, "summary": rawJSON(run.Summary), "segments": segments, "stages": stages,
 		"question": question,
 	}, nil
+}
+
+// v2Stage is a stage row, which carries its verification where the worker
+// reported one and no such key otherwise (§8.4). weft-remote/v1 declares none.
+func v2Stage(s ledger.WeftStage) map[string]any {
+	resource := stageResource(s)
+	if s.Verification != nil {
+		resource["verification"] = s.Verification
+	}
+	return resource
 }
 
 // v2Result is the result alone (run-result.json).

@@ -131,7 +131,7 @@ func (r *segmentStream) read(handlers map[string]eventHandler, stdout io.Reader,
 // v1Handlers are weft-remote/v1's segment events.
 func (r *segmentStream) v1Handlers() map[string]eventHandler {
 	return map[string]eventHandler{
-		"hello": r.helloV1, "stage": r.stageEvent, "parked": r.parked, "ended": r.endedV1,
+		"hello": r.helloV1, "stage": r.stageV1, "parked": r.parked, "ended": r.endedV1,
 	}
 }
 
@@ -140,7 +140,7 @@ func (r *segmentStream) v1Handlers() map[string]eventHandler {
 // protocol failure.
 func (r *segmentStream) v2Handlers() map[string]eventHandler {
 	handlers := map[string]eventHandler{
-		"hello": r.helloV2, "stage": r.stageEvent, "output": r.output, "liveness": r.liveness,
+		"hello": r.helloV2, "stage": r.stageV2, "output": r.output, "liveness": r.liveness,
 		"allowance": r.allowance, "parked": r.parked, "graded": r.gradedEvent, "summarized": r.summarizedEvent, "ended": r.endedV2,
 		"land_intent": r.unlanded("land_intent"), "land_step_result": r.unlanded("land_step_result"),
 	}
@@ -319,11 +319,25 @@ func (r *segmentStream) recordHello(event helloEvent) error {
 	return err
 }
 
-func (r *segmentStream) stageEvent(line []byte) error {
+func (r *segmentStream) stageV1(line []byte) error {
 	var event stageEvent
 	if err := decodeEvent(line, &event, "stage"); err != nil {
 		return err
 	}
+	return r.recordStage(event, nil)
+}
+
+// stageV2 is v1's stage plus the verification a verify stage carries once its
+// job has ended (§8.4, §11.3).
+func (r *segmentStream) stageV2(line []byte) error {
+	var event stageV2Event
+	if err := decodeEvent(line, &event, "stage"); err != nil {
+		return err
+	}
+	return r.recordStage(event.stageEvent, event.Verification)
+}
+
+func (r *segmentStream) recordStage(event stageEvent, reported json.RawMessage) error {
 	if err := r.envelope(event.envelope); err != nil {
 		return err
 	}
@@ -334,6 +348,10 @@ func (r *segmentStream) stageEvent(line []byte) error {
 		!oneOf(event.State, "running", "done", "failed", "needs_input", "stopped") {
 		return fmt.Errorf("invalid stage transition")
 	}
+	verification, err := stageVerification(event, reported)
+	if err != nil {
+		return err
+	}
 	r.stage = event.Stage
 	stage := ledger.WeftStage{
 		RunID: r.run.ID, Segment: r.segment.Segment, Stage: event.Stage,
@@ -341,10 +359,11 @@ func (r *segmentStream) stageEvent(line []byte) error {
 		Backend: nullSQL(event.Backend), State: event.State, Session: nullSQL(event.Session),
 		Detail: nullSQL(event.Detail), ExitCode: nullInt64(event.ExitCode),
 		Turns: nullInt64(event.Turns), Spend: event.Spend,
-		Processing: nullInt64(event.ProcessingMS), Tokens: event.Tokens, At: event.TS,
+		Processing: nullInt64(event.ProcessingMS), Tokens: event.Tokens,
+		Verification: verification, At: event.TS,
 	}
 	r.s.stateMu.Lock()
-	err := r.s.store.RecordWeftStage(stage)
+	err = r.s.store.RecordWeftStage(stage)
 	r.s.stateMu.Unlock()
 	if err != nil {
 		return err
@@ -812,6 +831,13 @@ type stageEvent struct {
 	Spend        json.RawMessage `json:"spend"`
 	ProcessingMS *int64          `json:"processing_ms"`
 	Tokens       json.RawMessage `json:"tokens"`
+}
+
+// stageV2Event's Verification is nil where the event has no such key, and the
+// literal null, which the contract refuses, where it is null.
+type stageV2Event struct {
+	stageEvent
+	Verification json.RawMessage `json:"verification"`
 }
 
 type parkedEvent struct {

@@ -19,7 +19,7 @@ func TestSchemaThirteenMigratesToFourteen(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range []string{`DROP TABLE snag_reports`, `UPDATE schema_meta SET value='13' WHERE key='schema_version'`} {
+	for _, stmt := range []string{`ALTER TABLE weft_stages DROP COLUMN verification`, `DROP TABLE snag_reports`, `UPDATE schema_meta SET value='13' WHERE key='schema_version'`} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			t.Fatal(err)
 		}
@@ -31,7 +31,7 @@ func TestSchemaThirteenMigratesToFourteen(t *testing.T) {
 	defer s.Close()
 	var version string
 	var books int
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "15" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "16" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	if err := s.db.QueryRow(`SELECT count(*) FROM weft_books`).Scan(&books); err != nil || books != 1 {
@@ -59,7 +59,7 @@ func TestSchemaFourteenMigratesToFifteen(t *testing.T) {
 	if _, _, err := s.PutSnagReport("r-1", []byte(`{"a":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range []string{`ALTER TABLE snag_reports DROP COLUMN groom_attempts`, `ALTER TABLE snag_reports DROP COLUMN groomed_at`,
+	for _, stmt := range []string{`ALTER TABLE weft_stages DROP COLUMN verification`, `ALTER TABLE snag_reports DROP COLUMN groom_attempts`, `ALTER TABLE snag_reports DROP COLUMN groomed_at`,
 		`UPDATE schema_meta SET value='14' WHERE key='schema_version'`} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			t.Fatal(err)
@@ -71,7 +71,7 @@ func TestSchemaFourteenMigratesToFifteen(t *testing.T) {
 	}
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "15" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "16" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	if r, err := s.SnagReport("r-1"); err != nil || string(r.Body) != `{"a":1}` || r.GroomAttempts != 0 || r.GroomedAt != "" {

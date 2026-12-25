@@ -26,7 +26,9 @@ package ledger
 // filed (snag report contract §3.2).
 // schemaVersion 15: how many times each report's ticket was groomed, and when
 // a groom wrote it.
-const schemaVersion = 15
+// schemaVersion 16: the verification a run's verify stage reported
+// (weft-service/v2 §8.4).
+const schemaVersion = 16
 
 // schemaSQL is the schema-2 DDL: §6 plus weft-remote/v1. IF NOT EXISTS
 // throughout because migrate applies it to a fresh database and to a schema-2
@@ -419,6 +421,14 @@ CREATE TABLE snag_reports (
 const snagGroomSQL = `
 ALTER TABLE snag_reports ADD COLUMN groom_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE snag_reports ADD COLUMN groomed_at TEXT;
+`
+
+// weftVerificationSQL is schema 16: weft_stages.verification, a settled verify
+// stage's verification as the JSON object the contract serves (§8.4). NULL is
+// a row that carries none: every other stage's, one still running, and one
+// recorded before weft reported it.
+const weftVerificationSQL = `
+ALTER TABLE weft_stages ADD COLUMN verification TEXT;
 `
 
 // weftAgentUIDBackfillKey is the schema_meta row the migration to schema 12

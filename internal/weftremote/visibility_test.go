@@ -415,7 +415,7 @@ func TestHostedRunStreamsOutputLivenessAndMetrics(t *testing.T) {
 			break
 		}
 	}
-	if seen["stage"] != 13 || seen["liveness"] != 2 || seen["allowance"] != 1 || seen["output"] != 0 {
+	if seen["stage"] != 15 || seen["liveness"] != 2 || seen["allowance"] != 1 || seen["output"] != 0 {
 		t.Fatalf("state stream carried %v", seen)
 	}
 
@@ -571,7 +571,7 @@ func TestOutputRetentionGapsAndSlowClients(t *testing.T) {
 	waitFor(t, func() bool {
 		run := h.run(runID)
 		_, newest, err := h.store.WeftOutputBounds(runID)
-		return err == nil && newest == 42 && len(run.Stages) == 5 && run.Stages[4].State == "done"
+		return err == nil && newest == 42 && len(run.Stages) == 6 && run.Stages[5].State == "done"
 	})
 
 	output := h.get("/v2/runs/" + runID + "/output?segment=1&stage=work&occurrence=1&attempt=1")
@@ -1021,7 +1021,7 @@ func TestHostedAnswerSegmentAndDiagnostics(t *testing.T) {
 // A weft-worker/v2 segment fails protocol on what the reader refuses: the
 // worker negatives of the manifest, a landing event or landed ended from a
 // segment launched without --land, a hello that disagrees with the probe,
-// and output chunks out of sequence.
+// output chunks out of sequence, and a pass in a verification with no report.
 func TestV2SegmentRefusals(t *testing.T) {
 	const sentinel = "SENTINEL-ANSWER-BODY-7f3c"
 	h := newV2Host(t)
@@ -1046,6 +1046,7 @@ func TestV2SegmentRefusals(t *testing.T) {
 		}
 	}
 	graded := base[indexOf(base, "graded")]
+	_, verified := stageLine(t, base, verifyStage, "done")
 	for i, tt := range []struct {
 		name   string
 		lines  func(id string) workerLines
@@ -1103,6 +1104,13 @@ func TestV2SegmentRefusals(t *testing.T) {
 			ev["answer"] = map[string]any{"text": sentinel}
 			return workerLines{ev}
 		}, "hello field answer has the wrong type"},
+		// The verification's detail is tk's words, never quoted.
+		{"a verification passing what no report recorded", func(id string) workerLines {
+			ev := maps.Clone(verified)
+			verification := maps.Clone(ev["verification"].(map[string]any))
+			verification["outcome"], verification["detail"], ev["verification"] = verificationCancelled, sentinel, verification
+			return workerLines{hello(id), ev}
+		}, "stage verification criteria[0].status must be not_run exactly when the job produced no report"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			id := fmt.Sprintf("weft/refusal-%04d", i+1)

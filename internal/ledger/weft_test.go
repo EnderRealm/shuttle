@@ -640,3 +640,57 @@ func TestTerminalSegmentStagesUnchanged(t *testing.T) {
 func mkdir(path string) error { return os.MkdirAll(path, 0o755) }
 
 func sandboxID(path string) string { return sandbox.RepositoryID(path) }
+
+// A ledger stamped 15 gains weft_stages.verification with its stage rows
+// intact and carrying none. A verification is then stored with its row and
+// announced on its event, and an event for the same attempt that carries none
+// leaves none behind.
+func TestSchemaFifteenMigratesToSixteen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runs.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := claimVisible(t, s, "demo/migrated-0016")
+	stages := reportedStages(t, s, run.ID)
+	for _, stmt := range []string{`ALTER TABLE weft_stages DROP COLUMN verification`,
+		`UPDATE schema_meta SET value='15' WHERE key='schema_version'`} {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatalf("migrate 15 to 16: %v", err)
+	}
+	defer s.Close()
+	var version string
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "16" {
+		t.Fatalf("version = %q %v", version, err)
+	}
+	got, err := s.GetWeftRun(run.ID)
+	if err != nil || !reflect.DeepEqual(got.Stages, stages) {
+		t.Fatalf("migrated stages = %+v %v, want %+v", got.Stages, err, stages)
+	}
+
+	verified := WeftStage{RunID: run.ID, Segment: 1, Stage: "verify", Occurrence: 1, Attempt: 1, State: "failed",
+		Verification: json.RawMessage(`{"outcome":"refused"}`), At: "2026-10-02T10:18:21.050Z"}
+	unverified := verified
+	unverified.Verification = nil
+	for _, stage := range []WeftStage{verified, unverified} {
+		if err := s.RecordWeftStage(stage); err != nil {
+			t.Fatal(err)
+		}
+		if got, err = s.GetWeftRun(run.ID); err != nil || !reflect.DeepEqual(got.Stages[len(got.Stages)-1], stage) {
+			t.Fatalf("stage = %+v %v, want %+v", got.Stages[len(got.Stages)-1], err, stage)
+		}
+		var payload string
+		if err := s.db.QueryRow(`SELECT payload FROM weft_events WHERE type='stage' ORDER BY seq DESC LIMIT 1`).Scan(&payload); err != nil {
+			t.Fatal(err)
+		}
+		if carried := strings.Contains(payload, `"verification":{"outcome":"refused"}`); carried != (stage.Verification != nil) ||
+			strings.Contains(payload, `"verification":null`) {
+			t.Fatalf("stage event = %s", payload)
+		}
+	}
+}
