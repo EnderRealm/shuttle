@@ -1,6 +1,7 @@
 package weftremote
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,7 +12,6 @@ import (
 	"github.com/EnderRealm/ticket/v8/pkg/ticket"
 
 	"shuttle/internal/ledger"
-	"shuttle/internal/provider/tkconfig"
 )
 
 var ticketEdit = regexp.MustCompile(`^/v2/tickets/([^/]+)/([^/]+)/edit$`)
@@ -34,7 +34,8 @@ type ticketEditRequest struct {
 // nothing.
 func (s *Service) handleTicketEdit(w http.ResponseWriter, r *http.Request, project, slug string) {
 	id := project + "/" + slug
-	s.mutateV2(w, r, func(body []byte, _ string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, _ string) (v2Commit, error) {
 		var req ticketEditRequest
 		if err := decodeV2(body, &req, "status", "priority", "read_status", "read_priority"); err != nil {
 			return refusedBy(err), nil
@@ -48,28 +49,30 @@ func (s *Service) handleTicketEdit(w http.ResponseWriter, r *http.Request, proje
 		case req.Priority != nil && ticket.ValidatePriority(*req.Priority) != nil:
 			return refused("malformed", "priority %d is outside 0-4", *req.Priority), nil
 		}
-		return s.writeTicket(project, slug, func(tx *ledger.WeftTx, c *catalog, id string) (bool, error) {
-			return s.editTicket(tx, c, id, req)
+		return s.writeTicket(&on, project, slug, func(guard editGuard, tickets ticketStore, _ *catalog, id string) (bool, error) {
+			return s.editTicket(guard, tickets, id, req)
 		})
 	})
 }
 
+// editGuard is ledger.WeftTx.EditGuard, inside the write's own transaction or
+// in one of its own.
+type editGuard func(id, verb string) error
+
+// ticketWrite judges a ticket write and makes it, and is whether it wrote:
+// tickets is where the ticket is read and written, and c the catalog it was
+// found in.
+type ticketWrite func(guard editGuard, tickets ticketStore, c *catalog, id string) (bool, error)
+
 // writeTicket is the commit of a ticket write (§5.4, §5.5, §5.8): refused
 // where the ticket is not on this host, otherwise write, run under the state
-// lock and answered with the ticket as GET reads it afterwards. write reports
-// whether it wrote. The stored report the ticket came from is read here,
-// outside the ledger transaction write runs in; no write changes which report
-// that is. On a hosted machine every one of them is refused: they write the
-// local store.
-func (s *Service) writeTicket(project, slug string, write func(tx *ledger.WeftTx, c *catalog, id string) (bool, error)) (v2Commit, error) {
+// lock and answered with the ticket as GET reads it afterwards. The stored
+// report the ticket came from is read here, outside the ledger transaction; no
+// write changes which report that is. A local write runs inside the
+// transaction that records its answer. One on the tk server is on's to make
+// before that transaction opens, which records what it came to.
+func (s *Service) writeTicket(on *commitCatalog, project, slug string, write ticketWrite) (v2Commit, error) {
 	id := project + "/" + slug
-	tk, err := tkconfig.Load(s.cfg.Paths.TKConfig)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := tk.LocalTicketsRoot(); err != nil {
-		return refused("capability_not_served", "%s was not written on host %s: %v", id, s.hostID, err), nil
-	}
 	c, err := s.clientCatalog()
 	if err != nil {
 		return nil, err
@@ -81,38 +84,90 @@ func (s *Service) writeTicket(project, slug string, write func(tx *ledger.WeftTx
 	if c.reports, err = s.reportRecords([]*ticket.Ticket{t}); err != nil {
 		return nil, err
 	}
+	if c.tk.Hosted() {
+		var wrote bool
+		var refusal *ledger.WeftRefusal
+		on.write = func() error {
+			var err error
+			c, wrote, err = s.writeHosted(c, id, write)
+			if errors.As(err, &refusal) {
+				return nil
+			}
+			return err
+		}
+		return func(tx *ledger.WeftTx) (v2Outcome, error) {
+			if refusal != nil {
+				return v2Outcome{}, refusal
+			}
+			return s.ticketWritten(tx, c, id, wrote)
+		}, nil
+	}
 	return func(tx *ledger.WeftTx) (v2Outcome, error) {
-		wrote, err := write(tx, c, id)
+		wrote, err := write(tx.EditGuard, localTickets{c.store}, c, id)
 		if err != nil {
 			return v2Outcome{}, err
 		}
-		// An edit that changed nothing wrote nothing and is no catalog
-		// event; one that wrote is read back and recorded, raising
-		// catalog_revision before the response's as_of is taken.
 		if wrote {
 			reports := c.reports
 			if c, err = s.clientCatalog(); err != nil {
 				return v2Outcome{}, err
 			}
 			c.reports = reports
-			if err := s.recordCatalogTx(tx, c); err != nil {
-				return v2Outcome{}, err
-			}
 		}
-		t, ok := c.snap.Get(id)
-		if !ok || c.byName[project] == nil {
-			return v2Outcome{}, fmt.Errorf("%s is no longer in tk after its write", id)
-		}
-		runs, err := tx.WeftRuns(id)
-		if err != nil {
-			return v2Outcome{}, err
-		}
-		v := &catalogView{catalog: c, runs: map[string][]*ledger.WeftRun{id: runs}}
-		if v.entries, err = tx.PendingEntries(); err != nil {
-			return v2Outcome{}, err
-		}
-		return v2Outcome{status: http.StatusOK, fields: map[string]any{"ticket": v.ticketDetail(c.byName[project], t)}}, nil
+		return s.ticketWritten(tx, c, id, wrote)
 	}, nil
+}
+
+// writeHosted makes a ticket write on the tk server c was read from, and is
+// the catalog as the server reads after it. The caller holds stateMu, so no
+// dispatch lands between the guard and the write, and has no ledger
+// transaction open, which would hold the ledger's write lock for as long as
+// the server takes to answer. The write is judged on a read made here: the
+// request's own was made before the lock was waited for.
+func (s *Service) writeHosted(c *catalog, id string, write ticketWrite) (*catalog, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), lockedReadTimeout)
+	defer cancel()
+	now, err := s.hostedCatalog(ctx, c.tk)
+	if err != nil {
+		return c, false, err
+	}
+	now.reports = c.reports
+	wrote, err := write(s.editGuard, &hostedTickets{ctx: ctx, client: s.tkClient(c.tk), snap: now.snap}, now, id)
+	if err != nil || !wrote {
+		return now, false, err
+	}
+	after, err := s.hostedCatalog(ctx, c.tk)
+	if err != nil {
+		return now, true, err
+	}
+	after.reports = c.reports
+	return after, true, nil
+}
+
+// ticketWritten answers a ticket write with the ticket as c, read since,
+// has it. An edit that changed nothing wrote nothing and is no catalog event;
+// one that wrote is recorded, raising catalog_revision before the response's
+// as_of is taken.
+func (s *Service) ticketWritten(tx *ledger.WeftTx, c *catalog, id string, wrote bool) (v2Outcome, error) {
+	if wrote {
+		if err := s.recordCatalogTx(tx, c); err != nil {
+			return v2Outcome{}, err
+		}
+	}
+	t, ok := c.snap.Get(id)
+	project := c.byName[projectOf(id)]
+	if !ok || project == nil {
+		return v2Outcome{}, fmt.Errorf("%s is no longer in tk after its write", id)
+	}
+	runs, err := tx.WeftRuns(id)
+	if err != nil {
+		return v2Outcome{}, err
+	}
+	v := &catalogView{catalog: c, runs: map[string][]*ledger.WeftRun{id: runs}}
+	if v.entries, err = tx.PendingEntries(); err != nil {
+		return v2Outcome{}, err
+	}
+	return v2Outcome{status: http.StatusOK, fields: map[string]any{"ticket": v.ticketDetail(project, t)}}, nil
 }
 
 // editTicket guards the ticket under the state lock, so no dispatch lands
@@ -120,11 +175,11 @@ func (s *Service) writeTicket(project, slug string, write func(tx *ledger.WeftTx
 // client read, then writes the edit through pkg/ticket's own edit path — an
 // epic set closed is abandoned as tk abandons one. It reports whether anything
 // was written: a priority equal to the current one changes nothing.
-func (s *Service) editTicket(tx *ledger.WeftTx, c *catalog, id string, req ticketEditRequest) (bool, error) {
-	if err := tx.EditGuard(id, editVerb); err != nil {
+func (s *Service) editTicket(guard editGuard, tickets ticketStore, id string, req ticketEditRequest) (bool, error) {
+	if err := guard(id, editVerb); err != nil {
 		return false, err
 	}
-	t, err := c.store.Get(id)
+	t, err := tickets.Get(id)
 	if err != nil {
 		return false, err
 	}
@@ -163,7 +218,7 @@ func (s *Service) editTicket(tx *ledger.WeftTx, c *catalog, id string, req ticke
 		// The abandon closes every non-terminal child in the epic's own
 		// project, so each is held to the epic's guard: the cascade must not
 		// write a status under a child's run any more than the edit itself.
-		snap, err := c.store.Snapshot()
+		snap, err := tickets.Snapshot()
 		if err != nil {
 			return false, err
 		}
@@ -178,7 +233,7 @@ func (s *Service) editTicket(tx *ledger.WeftTx, c *catalog, id string, req ticke
 				foreign = append(foreign, child.ID)
 				continue
 			}
-			if err := tx.EditGuard(child.ID, editVerb); err != nil {
+			if err := guard(child.ID, editVerb); err != nil {
 				return false, err
 			}
 		}
@@ -192,12 +247,12 @@ func (s *Service) editTicket(tx *ledger.WeftTx, c *catalog, id string, req ticke
 				id, strings.Join(foreign, ", "))}
 		}
 	}
-	closed, err := ticket.SaveEdit(c.store, t, req.Status != nil)
+	closed, err := tickets.saveEdit(t, req.Status != nil)
 	if len(closed) > 0 {
 		s.log.Printf("weft ticket edit host=%s: %s abandoned%s", s.hostID, id, ticket.ClosedChildrenNote(closed))
 	}
 	if err != nil {
-		// The file moved between the read above and the write, which wrote
+		// The ticket moved between the read above and the write, which wrote
 		// nothing; the values compared may no longer be the ticket's.
 		if errors.Is(err, ticket.ErrConflict) {
 			return false, &ledger.WeftRefusal{Code: "revision_conflict", Message: fmt.Sprintf(

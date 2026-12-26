@@ -28,8 +28,8 @@ import (
 
 const (
 	tkModule = "github.com/EnderRealm/ticket/v8"
-	// ShuttleToken is the bearer token of the client shuttle calls as, and
-	// agentToken that of the one Call writes as.
+	// ShuttleToken is the bearer token of the client shuttle calls as, a
+	// delegate, and agentToken that of the one Call writes as.
 	ShuttleToken = "shuttle-token"
 	agentToken   = "agent-token"
 	startTimeout = 10 * time.Second
@@ -49,6 +49,7 @@ type Server struct {
 	root    string
 	bin     string
 	clients string
+	proxy   *httputil.ReverseProxy
 	front   *httptest.Server
 
 	mu        sync.Mutex
@@ -66,12 +67,12 @@ func Start(t testing.TB, root string) *Server {
 	s := &Server{t: t, dir: dir, root: root, bin: filepath.Join(dir, "tk"), clients: filepath.Join(dir, "clients.yaml")}
 	module := s.goCommand("list", "-m", "-f", "{{.Dir}}", tkModule)
 	s.goCommand("build", "-C", strings.TrimSpace(module), "-o", s.bin, ".")
-	clients := fmt.Sprintf("clients:\n  - name: agent\n    owner: true\n    token_sha256: %x\n  - name: shuttle\n    token_sha256: %x\n",
+	clients := fmt.Sprintf("clients:\n  - name: agent\n    owner: true\n    token_sha256: %x\n  - name: shuttle\n    delegate: true\n    token_sha256: %x\n",
 		sha256.Sum256([]byte(agentToken)), sha256.Sum256([]byte(ShuttleToken)))
 	if err := os.WriteFile(s.clients, []byte(clients), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	proxy := &httputil.ReverseProxy{
+	s.proxy = &httputil.ReverseProxy{
 		ErrorLog: log.New(io.Discard, "", 0),
 		Rewrite: func(r *httputil.ProxyRequest) {
 			s.mu.Lock()
@@ -88,7 +89,7 @@ func Start(t testing.TB, root string) *Server {
 		intercept := s.intercept
 		s.mu.Unlock()
 		if intercept == nil || !intercept(w, r) {
-			proxy.ServeHTTP(w, r)
+			s.proxy.ServeHTTP(w, r)
 		}
 	}))
 	s.URL = s.front.URL
@@ -176,6 +177,14 @@ func (s *Server) Intercept(f func(http.ResponseWriter, *http.Request) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.intercept = f
+}
+
+// Cut passes an intercepted request to the server and drops the connection
+// before its answer, so the caller cannot tell whether it was served. It does
+// not return.
+func (s *Server) Cut(r *http.Request) {
+	s.proxy.ServeHTTP(httptest.NewRecorder(), r)
+	panic(http.ErrAbortHandler)
 }
 
 // Requests are the requests that reached the front since the last call, each

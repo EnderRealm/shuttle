@@ -3,7 +3,7 @@ module shuttle
 go 1.26
 
 require (
-	github.com/EnderRealm/ticket/v8 v8.15.1-0.20261224235851-1812fc7f6549
+	github.com/EnderRealm/ticket/v8 v8.15.1-0.20261226044006-dd465074f08b
 	github.com/coder/websocket v1.8.15
 	github.com/creack/pty v1.1.24
 	github.com/robfig/cron/v3 v3.0.1

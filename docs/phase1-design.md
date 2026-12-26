@@ -780,12 +780,36 @@ the same refusal. There is no fallback to a local store:
   config and the trial's own store, and send the server nothing. They dispatch
   trial entries alone. An entry of the host catalog that waits is the watch's to
   dispatch, which a settled trial segment wakes for it.
-- Shuttle's ticket writes are not served there yet: ticket edits, marks, reopens
-  and test results through the weft service, report intake, grooming, and the
-  actions of an observer with a `tickets` scope each fail saying so.
+- An operator's ticket write through the weft service (an edit, a mark, a test, a
+  decision on a reopen, a report's move) is judged on a fresh read of the server
+  and held to that read's `precondition`, so a ticket another client moved
+  meanwhile is a `revision_conflict`. The read, the write and the read back run
+  under the service's state lock, ten seconds for all three, and never with a
+  ledger transaction open: that would hold SQLite's write lock for as long as the
+  server takes. The answer, a refusal included, is recorded after, and a recorded
+  request replays without asking the server. A mark or a test carries an
+  `action_id` derived from the request, so one whose answer was lost replays in tk
+  when it is sent again. An edit has none, and is then refused as a conflict
+  rather than applied twice.
+- A report is filed in several calls, since `ticket_discover` takes no note,
+  picture or extra field: the bug under the report's id, its notes, its picture,
+  then its report fields. A ticket that carries those is filed whole. One without
+  them is found by the report's id on the next pass and finished. A report the
+  server does not take is kept with the reason and tried again.
+- Every write names a `source`, `TK_SOURCE` or `human` as a local write is
+  attributed, and tk records it as `<client>/<source>`. The server takes one only
+  from a delegate, so its clients file must mark shuttle's client
+  `delegate: true`. From any other client each write is refused, and there is no
+  fallback to writing without a source.
+- The server must run a tk that takes timestamps and JSON as extra-field values
+  (ticket/accept-timestamps-json-899c), which reopen decisions and report moves
+  write.
+- Grooming, and the actions of an observer with a `tickets` scope, are not served
+  there yet: each fails saying so.
 
 `~/.ticket/state` stays on the machine: `tk-journal` and the mutation log below
-hold what this machine wrote, hosted or not.
+hold what this machine wrote itself. A write made through the tk server is in the
+server's mutation log.
 
 Ticket namespaces and repositories are enumerated separately. Root (`_root`) is
 a ticket namespace bound to no repository, and a project registered with no

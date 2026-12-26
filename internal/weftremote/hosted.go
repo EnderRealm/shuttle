@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	// lockedReadTimeout bounds a read of the tk server made while stateMu is
-	// held, which every other request of the host waits behind. No ledger
-	// transaction is open during one, so the store and other processes' writes
-	// to the same file do not wait.
+	// lockedReadTimeout bounds what is asked of the tk server while stateMu is
+	// held, which every other request of the host waits behind: a read, or a
+	// ticket write with the reads before and after it. No ledger transaction is
+	// open during one, so the store and other processes' writes to the same file
+	// do not wait.
 	lockedReadTimeout = 10 * time.Second
 	// cleanupReadTimeout bounds a read of the tk server a stop, a cancel or a
 	// reap waits behind and goes on without (cleanupDispatch).
@@ -48,6 +49,15 @@ func (s *Service) hostedSnapshot(ctx context.Context, cfg tkconfig.Config) (*tic
 		return nil, &incompleteReadError{diagnostics: problems}
 	}
 	return snap, nil
+}
+
+// hostedCatalog is one complete read of the tk server cfg names, as a catalog.
+func (s *Service) hostedCatalog(ctx context.Context, cfg tkconfig.Config) (*catalog, error) {
+	snap, err := s.hostedSnapshot(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return s.catalogOf(cfg, nil, snap)
 }
 
 // currentCatalog is c as tk reads now, for a commit that admits or dispatches

@@ -79,9 +79,12 @@ func refusalStatus(code string) int {
 // commitCatalog is the tk read a mutation's commit is judged on: read is
 // prepare's, made outside any lock, and now is that catalog as tk reads once
 // the commit has its turn (currentCatalog). prepare sets read only with a
-// commit that uses now; while it is nil tk is not asked again.
+// commit that uses now; while it is nil tk is not asked again. A ticket write
+// on the tk server sets write instead, which reads the server, writes it and
+// reads it back at the same point, for the commit to record.
 type commitCatalog struct {
 	read, now *catalog
+	write     func() error
 }
 
 // mutateV2 is every v2 POST and PUT (§4.2, §6.3): a replay returns the
@@ -97,15 +100,15 @@ func (s *Service) mutateV2(w http.ResponseWriter, r *http.Request, prepare func(
 }
 
 // mutateV2Current is mutateV2 for a request whose commit admits or dispatches
-// on on.now.
+// on on.now, or writes a ticket.
 func (s *Service) mutateV2Current(w http.ResponseWriter, r *http.Request, on *commitCatalog, prepare func(body []byte, key string) (v2Commit, error)) {
 	s.mutateV2Limit(w, r, maxRequestBytes, on, prepare)
 }
 
 // mutateV2Limit is mutateV2Current for a body of at most limit bytes. on is
-// made current under stateMu and before the transaction opens: the transaction
-// holds SQLite's write lock and the store's one connection, which a slow tk
-// server must not keep from the rest of the host.
+// made current, or its write made, under stateMu and before the transaction
+// opens: the transaction holds SQLite's write lock and the store's one
+// connection, which a slow tk server must not keep from the rest of the host.
 func (s *Service) mutateV2Limit(w http.ResponseWriter, r *http.Request, limit int64, on *commitCatalog, prepare func(body []byte, key string) (v2Commit, error)) {
 	key := r.Header.Get("Idempotency-Key")
 	if !validIdempotencyKey(key) {
@@ -146,11 +149,15 @@ func (s *Service) mutateV2Limit(w http.ResponseWriter, r *http.Request, limit in
 	)
 	prior = nil
 	s.stateMu.Lock()
-	if on.read != nil {
+	if on.read != nil || on.write != nil {
 		// A key recorded while this request waited for the lock is replayed,
 		// which needs nothing of tk.
 		_, err = s.store.GetWeftRequest(s.tokenID, key)
-		if errors.Is(err, sql.ErrNoRows) {
+		switch {
+		case !errors.Is(err, sql.ErrNoRows):
+		case on.write != nil:
+			err = on.write()
+		default:
 			on.now, err = s.currentCatalog(on.read)
 		}
 	}

@@ -179,7 +179,8 @@ func (c *catalog) reportMoves(t *ticket.Ticket) (groomedAt, reworkAt, decided, b
 // ticket's status and parent, and nothing else. Its refusals come in the
 // contract's order, and each writes nothing.
 func (s *Service) handleTicketReport(w http.ResponseWriter, r *http.Request, project, slug string) {
-	s.mutateV2(w, r, func(body []byte, _ string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, _ string) (v2Commit, error) {
 		var req ticketReportRequest
 		if err := decodeV2(body, &req, "action", "read_updated"); err != nil {
 			return refusedBy(err), nil
@@ -205,8 +206,8 @@ func (s *Service) handleTicketReport(w http.ResponseWriter, r *http.Request, pro
 		if req.ReadUpdated == nil {
 			return refused("malformed", "read_updated is null"), nil
 		}
-		return s.writeTicket(project, slug, func(tx *ledger.WeftTx, c *catalog, id string) (bool, error) {
-			return true, s.moveReport(tx, c, id, *req.ReadUpdated, req.Action, book)
+		return s.writeTicket(&on, project, slug, func(guard editGuard, tickets ticketStore, c *catalog, id string) (bool, error) {
+			return true, s.moveReport(guard, tickets, c, id, *req.ReadUpdated, req.Action, book)
 		})
 	})
 }
@@ -215,8 +216,8 @@ func (s *Service) handleTicketReport(w http.ResponseWriter, r *http.Request, pro
 // between the guard and the write, holds it as tk reads it now to what the
 // client read, then makes the move and writes the ticket through
 // pkg/ticket's edit path. book is a file's epic, "" for none.
-func (s *Service) moveReport(tx *ledger.WeftTx, c *catalog, id string, read time.Time, move, book string) error {
-	t, err := c.store.Get(id)
+func (s *Service) moveReport(guard editGuard, tickets ticketStore, c *catalog, id string, read time.Time, move, book string) error {
+	t, err := tickets.Get(id)
 	if err != nil {
 		return err
 	}
@@ -227,7 +228,7 @@ func (s *Service) moveReport(tx *ledger.WeftTx, c *catalog, id string, read time
 	if t.Extra == nil {
 		t.Extra = map[string]string{}
 	}
-	if err := tx.EditGuard(id, reportVerb); err != nil {
+	if err := guard(id, reportVerb); err != nil {
 		return err
 	}
 	// The instant the host serves is to the millisecond.
@@ -251,7 +252,7 @@ func (s *Service) moveReport(tx *ledger.WeftTx, c *catalog, id string, read time
 	if err != nil {
 		return err
 	}
-	if _, err := ticket.SaveEdit(c.store, t, t.Status != found); err != nil {
+	if _, err := tickets.saveEdit(t, t.Status != found); err != nil {
 		// The file moved between the read above and the write, which wrote
 		// nothing.
 		if errors.Is(err, ticket.ErrConflict) {

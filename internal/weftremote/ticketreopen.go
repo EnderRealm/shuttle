@@ -46,7 +46,8 @@ type ticketReopenRequest struct {
 // the ticket's status, and nothing else. Its refusals come in the contract's
 // order, and each writes nothing.
 func (s *Service) handleTicketReopen(w http.ResponseWriter, r *http.Request, project, slug string) {
-	s.mutateV2(w, r, func(body []byte, _ string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, _ string) (v2Commit, error) {
 		var req ticketReopenRequest
 		if err := decodeV2(body, &req, "action", "read_updated"); err != nil {
 			return refusedBy(err), nil
@@ -59,8 +60,8 @@ func (s *Service) handleTicketReopen(w http.ResponseWriter, r *http.Request, pro
 		if req.ReadUpdated == nil {
 			return refused("malformed", "read_updated is null"), nil
 		}
-		return s.writeTicket(project, slug, func(tx *ledger.WeftTx, c *catalog, id string) (bool, error) {
-			return true, s.decideReopen(tx, c, id, *req.ReadUpdated, req.Action)
+		return s.writeTicket(&on, project, slug, func(guard editGuard, tickets ticketStore, _ *catalog, id string) (bool, error) {
+			return true, s.decideReopen(guard, tickets, id, *req.ReadUpdated, req.Action)
 		})
 	})
 }
@@ -70,15 +71,15 @@ func (s *Service) handleTicketReopen(w http.ResponseWriter, r *http.Request, pro
 // client read, then makes the decision or its undo and writes the ticket
 // through pkg/ticket's edit path. A reopen is the observer's receipt in tk,
 // whether or not a held notebook still records its evidence.
-func (s *Service) decideReopen(tx *ledger.WeftTx, c *catalog, id string, read time.Time, move string) error {
-	t, err := c.store.Get(id)
+func (s *Service) decideReopen(guard editGuard, tickets ticketStore, id string, read time.Time, move string) error {
+	t, err := tickets.Get(id)
 	if err != nil {
 		return err
 	}
 	if _, ok := hasReceipt(t, observer.ReopenActionID); !ok {
 		return &ledger.WeftRefusal{Code: "not_reopened", Message: fmt.Sprintf("%s was not reopened by an observer", id)}
 	}
-	if err := tx.EditGuard(id, reopenVerb); err != nil {
+	if err := guard(id, reopenVerb); err != nil {
 		return err
 	}
 	// The instant the host serves is to the millisecond.
@@ -115,7 +116,7 @@ func (s *Service) decideReopen(tx *ledger.WeftTx, c *catalog, id string, read ti
 		t.Extra[reopenDecidedField], t.Extra[reopenDecidedAtField] = move, formatTime(time.Now())
 		t.Status = reopenLeaves[move]
 	}
-	if _, err := ticket.SaveEdit(c.store, t, true); err != nil {
+	if _, err := tickets.saveEdit(t, true); err != nil {
 		// The file moved between the read above and the write, which wrote
 		// nothing.
 		if errors.Is(err, ticket.ErrConflict) {

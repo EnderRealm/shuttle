@@ -62,6 +62,8 @@ type catalogProject struct {
 // catalog is one complete tk read: every registered project with its tickets,
 // off one snapshot, and the trial stores read beside it, each once (§11.7).
 type catalog struct {
+	// tk is the config the read was made under.
+	tk tkconfig.Config
 	// store is the local store the read was of, nil in hosted mode, where the
 	// read was of the tk server.
 	store *ticket.MultiStore
@@ -120,11 +122,7 @@ func (s *Service) readCatalogWithin(ctx context.Context) (*catalog, error) {
 		return nil, err
 	}
 	if cfg.Hosted() {
-		snap, err := s.hostedSnapshot(ctx, cfg)
-		if err != nil {
-			return nil, err
-		}
-		return s.catalogOf(cfg, nil, snap)
+		return s.hostedCatalog(ctx, cfg)
 	}
 	store := ticket.NewMultiStore(cfg.TicketsRoot())
 	snap, err := store.Snapshot()
@@ -149,7 +147,7 @@ func (s *Service) catalogOf(cfg tkconfig.Config, store *ticket.MultiStore, snap 
 		}
 	}
 	homes := homeDirectories()
-	c := &catalog{store: store, snap: snap, byName: map[string]*catalogProject{}, trials: trialStores{}, readAt: time.Now(),
+	c := &catalog{tk: cfg, store: store, snap: snap, byName: map[string]*catalogProject{}, trials: trialStores{}, readAt: time.Now(),
 		held: s.notebooks.read()}
 	for _, name := range cfg.Names() {
 		if !v2ProjectID.MatchString(name) {

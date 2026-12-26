@@ -696,40 +696,21 @@ func (h *queueHost) storeFiles() map[string]string {
 	return files
 }
 
-// The writes that open the local store are refused on a hosted machine, by
-// the client's request and by the report intake alike, and write neither
-// store.
-func TestHostedWritesNotServed(t *testing.T) {
-	s := newReportStudio(t)
-	server := host(t, s.central, s.tkConfig)
-	rec := s.request(t, http.MethodPost, "/v2/tickets/"+noReport+"/edit", "edit",
-		`{"contract_version":"weft-service/v2","status":null,"priority":0,"read_status":"backlog","read_priority":2}`)
-	doc := decode(t, rec.Body.Bytes()).(map[string]any)
-	message, _ := doc["error"].(map[string]any)["message"].(string)
-	if rec.Code != http.StatusNotImplemented || doc["error"].(map[string]any)["code"] != "capability_not_served" ||
-		!strings.Contains(message, "tk is hosted at "+server.URL) {
-		t.Fatalf("a hosted edit = %d %s", rec.Code, rec.Body.String())
-	}
-
-	h := newIntakeHost(t)
-	h.projects("weft")
-	intake := host(t, h.central, h.tkConfig)
-	expectAccepted(t, h.report(reportNew), reportID)
-	h.service.fileStoredReports()
-	stored, err := h.store.SnagReport(reportID)
-	if err != nil || !strings.Contains(stored.Reason, "tk is hosted at "+intake.URL) {
-		t.Fatalf("stored report = %+v, %v, want it kept and saying why", stored, err)
-	}
-	if got := h.uploaded(); len(got) != 0 {
-		t.Fatalf("%d pictures were uploaded for a report that cannot be filed", len(got))
-	}
-	for _, got := range [][]string{server.Requests(), intake.Requests()} {
-		for _, request := range got {
-			if !strings.HasPrefix(request, "GET ") {
-				t.Errorf("a refused write sent %s", request)
-			}
-		}
-	}
+// The operator's ticket writes and the report intake of a hosted host land on
+// the tk server's tickets and answer as a local host's do, never over a state
+// they did not read and never twice (hostedwrite_test.go).
+func TestHostedOperatorMutations(t *testing.T) {
+	t.Run("answers as a local host", writesAnswerAsLocal)
+	t.Run("attribution", writesAreAttributed)
+	t.Run("stale read", staleWritesConflict)
+	t.Run("replay", recordedWritesReplay)
+	t.Run("lost answer", lostWritesApplyOnce)
+	t.Run("stalled write", stalledWriteLeavesLedgerWritable)
+	t.Run("report filed", reportFiledAsLocal)
+	t.Run("report cut short", cutReportIsTakenUp)
+	t.Run("report keeps its book", cutReportKeepsItsBook)
+	t.Run("report fails its ticket once", cutFailFailsOnce)
+	t.Run("report kept", unfilableReportIsKept)
 }
 
 // A report waiting to be groomed on a hosted machine is left as it is: no run

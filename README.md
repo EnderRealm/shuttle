@@ -22,9 +22,10 @@ not-served capabilities answering 501. The catalog reads tk through
 store every five seconds so edits made outside Shuttle reach clients as catalog
 events. Where tk's config names a `server`, the catalog and admission read that
 tk server instead and follow its event stream, a server that cannot be reached
-is refused as a partial read is, and Shuttle's own ticket writes (edits, marks,
-reports, grooming, observer actions) are refused: they are not served there yet
-(`docs/phase1-design.md` §8.4). Launches, frontier selections, answers and resumes enter one durable
+is refused as a partial read is, and ticket edits, marks, tests, reopen decisions
+and reports are written there. That needs Shuttle's client marked `delegate: true`
+in the server's clients file. Grooming and observer ticket actions are still
+refused: they are not served there yet (`docs/phase1-design.md` §8.4). Launches, frontier selections, answers and resumes enter one durable
 admission queue under a host-wide cap (default 3, `PUT /v2/queue/capacity`);
 dispatch takes the repository reservation and a slot, mints the run, and
 spawns a `weft-remote/v1` worker segment through the supervisor. Waiting work

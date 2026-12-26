@@ -45,7 +45,8 @@ type ticketTestRequest struct {
 // pkg/ticket's own actions. Its refusals come in the contract's order, and
 // each writes nothing.
 func (s *Service) handleTicketTest(w http.ResponseWriter, r *http.Request, project, slug string) {
-	s.mutateV2(w, r, func(body []byte, key string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, key string) (v2Commit, error) {
 		var req ticketTestRequest
 		if err := decodeV2(body, &req, "action", "checks", "note", "read_updated"); err != nil {
 			return refusedBy(err), nil
@@ -84,9 +85,9 @@ func (s *Service) handleTicketTest(w http.ResponseWriter, r *http.Request, proje
 		case req.ReadUpdated == nil:
 			return refused("malformed", "read_updated is null"), nil
 		}
-		return s.writeTicket(project, slug, func(tx *ledger.WeftTx, c *catalog, id string) (bool, error) {
+		return s.writeTicket(&on, project, slug, func(guard editGuard, tickets ticketStore, _ *catalog, id string) (bool, error) {
 			action.ID = id
-			return true, s.testTicket(tx, c, *req.ReadUpdated, action)
+			return true, s.testTicket(guard, tickets, *req.ReadUpdated, action)
 		})
 	})
 }
@@ -95,9 +96,9 @@ func (s *Service) handleTicketTest(w http.ResponseWriter, r *http.Request, proje
 // between the guard and the write, holds it as tk reads it now to what the
 // client read, then applies the action against that read. Whether the action
 // applies to the ticket is tk's to decide.
-func (s *Service) testTicket(tx *ledger.WeftTx, c *catalog, read time.Time, action ticket.ActionRequest) error {
+func (s *Service) testTicket(guard editGuard, tickets ticketStore, read time.Time, action ticket.ActionRequest) error {
 	id := action.ID
-	t, err := c.store.Get(id)
+	t, err := tickets.Get(id)
 	if err != nil {
 		return err
 	}
@@ -106,7 +107,7 @@ func (s *Service) testTicket(tx *ledger.WeftTx, c *catalog, read time.Time, acti
 	if !slices.ContainsFunc(t.Actions, func(r ticket.ActionReceipt) bool {
 		return r.Kind == ticket.ReceiptApply && r.ID == action.ActionID
 	}) {
-		if err := tx.EditGuard(id, testVerb); err != nil {
+		if err := guard(id, testVerb); err != nil {
 			return err
 		}
 		// The instant the host serves is to the millisecond.
@@ -117,7 +118,7 @@ func (s *Service) testTicket(tx *ledger.WeftTx, c *catalog, read time.Time, acti
 		}
 	}
 	action.Precondition = t.Precondition()
-	_, err = ticket.ApplyAction(c.store, action)
+	err = tickets.applyAction(action)
 	switch {
 	case err == nil:
 		return nil
