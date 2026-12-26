@@ -3,6 +3,7 @@ package weftremote
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -701,6 +702,29 @@ func TestServeNotebookObserveAndCorrect(t *testing.T) {
 	}
 	if n.stored(other).State != observer.StateAnswered {
 		t.Fatal("a failed release undid the observation")
+	}
+}
+
+// A release may wait on a tk server, so it is applied with no ledger
+// transaction open: another process writes the same file meanwhile.
+func TestNotebookReleaseLeavesLedgerWritable(t *testing.T) {
+	n := newNotebookStudio(t)
+	n.ask("build-151-everywhere", "weft/example-build-wait-6d7e", "Build 151 or later is on the Studio, the MacBook and the iPhone.")
+	released := errors.New("no release was applied")
+	n.service.releaseObserved = func(*observer.Entry, *observer.Assessment, string) observer.DoorRelease {
+		other, err := ledger.Open(filepath.Join(n.root, "runs.db"))
+		if err == nil {
+			err = other.Pause("nightly-summary")
+			other.Close()
+		}
+		released = err
+		return n.release
+	}
+	r := n.send(http.MethodPost, "/v2/observers/harness/shuttle/entries/build-151-everywhere/observations", "observe-1",
+		notebookBody(t, "notebook-observation-request.json", n.revision()))
+	r.expect(t, http.StatusCreated, "notebook-observation-response.json")
+	if released != nil {
+		t.Fatalf("another process writing the ledger during the release: %v", released)
 	}
 }
 

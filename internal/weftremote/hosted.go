@@ -45,7 +45,7 @@ func (s *Service) hostedSnapshot(ctx context.Context, cfg tkconfig.Config) (*tic
 	if err != nil {
 		return nil, err
 	}
-	if problems := snapshotProblems(snap); len(problems) > 0 {
+	if problems := tkclient.SnapshotProblems(snap); len(problems) > 0 {
 		return nil, &incompleteReadError{diagnostics: problems}
 	}
 	return snap, nil

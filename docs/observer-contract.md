@@ -447,10 +447,10 @@ the tk projects its notes, reopens, releases and finishes may land in;
 `max_discoveries` caps the tickets one run may create, and `0` refuses
 discoveries outright. When the block is present `paths.tk_config` must be an
 absolute path to a loadable tk config, since the store is opened from its
-`central_root` the way the tk providers open it. On a machine whose tk config
-names a `server` the block is refused before the run: ticket actions are not
-served there yet. A registration without the
-block applies nothing: every action is retained and refused with the reason
+`central_root` the way the tk providers open it. Where that config names a
+`server`, the tickets are read and written on that tk server instead
+(`docs/phase1-design.md` §8.4). A registration without the block applies
+nothing: every action is retained and refused with the reason
 `ticket output is not configured for this observer`.
 
 The collector is executed directly as argv, never through a shell, from its
@@ -635,9 +635,11 @@ widen it, target another ticket, or stand in for a person's decision.
   same terms: a lost claim or settle, or a run that died after the claim or
   after the release landed, resumes from its stage and leaves the ticket
   released once under `observer-release`. A finish reconciles on the terms a
-  release does and leaves the step finished once under `observer-finish`. The
-  destination is bound at the decision: the tk store root and, for a discovery,
-  the project are persisted with the record before the claim, and a resume
+  release does and leaves the step finished once under `observer-finish`. A write
+  a tk server did not answer for may have landed, so it is recorded `failed` with
+  the action still claimed, and the reconciliation sends it again. The
+  destination is bound at the decision: the tk store root (the server's URL on a
+  hosted machine) and, for a discovery, the project are persisted with the record before the claim, and a resume
   whose registration now names another store or `discovery_project` does not
   redirect the write; it records the action `failed` with both destinations and
   leaves it for a person. An assessment without a record receipt is replayed

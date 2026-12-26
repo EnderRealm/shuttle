@@ -468,7 +468,8 @@ func operator() (string, error) {
 
 // handleNotebookQuestion adds a question (§5.7).
 func (s *Service) handleNotebookQuestion(w http.ResponseWriter, r *http.Request, domain, name string) {
-	s.mutateV2(w, r, func(body []byte, key string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, key string) (v2Commit, error) {
 		var req notebookQuestionRequest
 		if err := decodeV2(body, &req, "revision"); err != nil {
 			return refusedBy(err), nil
@@ -479,7 +480,7 @@ func (s *Service) handleNotebookQuestion(w http.ResponseWriter, r *http.Request,
 		if req.Revision == nil {
 			return refusedBy(revisionNull()), nil
 		}
-		return s.writeNotebook(domain, name, "", *req.Revision, key, func(w notebookWriter) (int, map[string]any, error) {
+		return s.writeNotebook(&on, domain, name, "", *req.Revision, key, func(w notebookWriter) (int, map[string]any, error) {
 			q, err := req.question(w.held.Identity, w.operator, time.Now())
 			if err != nil {
 				return 0, nil, err
@@ -496,7 +497,8 @@ func (s *Service) handleNotebookQuestion(w http.ResponseWriter, r *http.Request,
 // handleNotebookCommand is a revision, a retirement, an observation or a
 // correction of one entry (§5.7).
 func (s *Service) handleNotebookCommand(w http.ResponseWriter, r *http.Request, domain, name, entry, command string) {
-	s.mutateV2(w, r, func(body []byte, key string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, key string) (v2Commit, error) {
 		var write func(notebookWriter) (int, map[string]any, error)
 		var revision *int64
 		switch command {
@@ -595,7 +597,7 @@ func (s *Service) handleNotebookCommand(w http.ResponseWriter, r *http.Request, 
 		if revision == nil {
 			return refusedBy(revisionNull()), nil
 		}
-		return s.writeNotebook(domain, name, entry, *revision, key, write), nil
+		return s.writeNotebook(&on, domain, name, entry, *revision, key, write), nil
 	})
 }
 
@@ -628,8 +630,10 @@ func (s *Service) release(w notebookWriter, e *observer.Entry, a *observer.Asses
 	}
 	apply := s.releaseObserved
 	if apply == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), lockedReadTimeout)
+		defer cancel()
 		apply = func(entry *observer.Entry, observation *observer.Assessment, requestID string) observer.DoorRelease {
-			return runner.ReleaseObserved(s.cfg, entry, observation, requestID)
+			return runner.ReleaseObserved(ctx, s.cfg, entry, observation, requestID)
 		}
 	}
 	release := apply(e, a, w.req.RequestID)
@@ -641,66 +645,97 @@ func (s *Service) release(w notebookWriter, e *observer.Entry, a *observer.Asses
 	return map[string]any{"status": release.Status, "ticket": optionalString(release.Ticket), "reason": optionalString(release.Reason)}
 }
 
-// writeNotebook is the commit of a notebook write (§5.7). Under the state
-// lock it refuses, in the contract's order, an observer the host holds no
-// notebook for, an entry the notebook does not hold, a revision that is not
-// the notebook's and a retired entry; then applies write at the client's
-// revision under the Idempotency-Key as the request id, writes the one
-// notebook event at the revision after it, and answers the entry as GET reads
-// it then. The notebook is pushed once the answer is written. write answers
-// its status and fields, "entry" naming the entry the response carries.
-func (s *Service) writeNotebook(domain, name, entry string, revision int64, key string,
+// notebookWritten is a notebook write as made: its answer, and the revision
+// the notebook is at after it.
+type notebookWritten struct {
+	identity observer.Identity
+	entry    string
+	revision int64
+	status   int
+	fields   map[string]any
+}
+
+// writeNotebook is the commit of a notebook write (§5.7). The write is on's to
+// make, under the state lock and before the ledger transaction opens, since
+// the release it may apply can wait on a tk server; the transaction records
+// what it came to, with the one notebook event at the revision after it. The
+// notebook is pushed once the answer is written.
+func (s *Service) writeNotebook(on *commitCatalog, domain, name, entry string, revision int64, key string,
 	write func(notebookWriter) (int, map[string]any, error)) v2Commit {
-	return func(tx *ledger.WeftTx) (v2Outcome, error) {
-		o, ok := s.heldObservers()[domain+"/"+name]
-		if !ok {
-			return v2Outcome{}, &ledger.WeftRefusal{Code: "observer_not_found", Message: observerNotFound(domain, name)}
+	var written notebookWritten
+	var refusal *ledger.WeftRefusal
+	on.write = func() error {
+		var err error
+		written, err = s.applyNotebook(domain, name, entry, revision, key, write)
+		if errors.As(err, &refusal) {
+			return nil
 		}
-		held := o.held
-		ctx := context.Background()
-		m, err := held.Read(ctx)
-		if err != nil {
-			return v2Outcome{}, err
-		}
-		w := notebookWriter{held: held, req: observer.Request{Identity: held.Identity, Revision: revision, RequestID: key}}
-		if entry != "" {
-			id := held.Identity.Qualify(entry)
-			if w.entry, err = m.Entry(id); errors.Is(err, observer.ErrNoEntry) {
-				return v2Outcome{}, &ledger.WeftRefusal{Code: "notebook_entry_not_found", Message: entryNotFound(id, held.Identity)}
-			} else if err != nil {
-				return v2Outcome{}, err
-			}
-		}
-		if current := m.Revision(); current != revision {
-			return v2Outcome{}, staleNotebook(held.Identity, current, revision)
-		}
-		if w.entry != nil && w.entry.State == observer.StateRetired {
-			return v2Outcome{}, retiredEntry(w.entry.ID)
-		}
-		if w.operator, err = operator(); err != nil {
-			return v2Outcome{}, err
-		}
-		status, fields, err := write(w)
-		if err != nil {
-			return v2Outcome{}, s.notebookRefusal(ctx, held, w.entry, revision, err)
-		}
-		after, err := held.Read(ctx)
-		if err != nil {
-			return v2Outcome{}, err
-		}
-		e, err := after.Entry(fields["entry"].(string))
-		if err != nil {
-			return v2Outcome{}, err
-		}
-		fields["entry"], fields["revision"] = entryView(after, e), after.Revision()
-		if err := tx.NotebookEvent(observerID(held.Identity), after.Revision()); err != nil {
-			return v2Outcome{}, err
-		}
-		s.notebooks.revisions[held.Identity] = after.Revision()
-		s.log.Printf("weft notebook host=%s key=%s observer=%s entry=%s: revision %d -> %d",
-			s.hostID, ledger.BodySHA([]byte(key)), observerID(held.Identity), e.ID, revision, after.Revision())
-		return v2Outcome{status: status, fields: fields, after: func() { go s.pushNotebook(held.Identity, key) }}, nil
+		return err
 	}
+	return func(tx *ledger.WeftTx) (v2Outcome, error) {
+		if refusal != nil {
+			return v2Outcome{}, refusal
+		}
+		if err := tx.NotebookEvent(observerID(written.identity), written.revision); err != nil {
+			return v2Outcome{}, err
+		}
+		s.notebooks.revisions[written.identity] = written.revision
+		s.log.Printf("weft notebook host=%s key=%s observer=%s entry=%s: revision %d -> %d",
+			s.hostID, ledger.BodySHA([]byte(key)), observerID(written.identity), written.entry, revision, written.revision)
+		return v2Outcome{status: written.status, fields: written.fields, after: func() { go s.pushNotebook(written.identity, key) }}, nil
+	}
+}
+
+// applyNotebook refuses, in the contract's order, an observer the host holds
+// no notebook for, an entry the notebook does not hold, a revision that is not
+// the notebook's and a retired entry; then applies write at the client's
+// revision under the Idempotency-Key as the request id, and answers the entry
+// as GET reads it then. write answers its status and fields, "entry" naming
+// the entry the response carries.
+func (s *Service) applyNotebook(domain, name, entry string, revision int64, key string,
+	write func(notebookWriter) (int, map[string]any, error)) (notebookWritten, error) {
+	o, ok := s.heldObservers()[domain+"/"+name]
+	if !ok {
+		return notebookWritten{}, &ledger.WeftRefusal{Code: "observer_not_found", Message: observerNotFound(domain, name)}
+	}
+	held := o.held
+	ctx := context.Background()
+	m, err := held.Read(ctx)
+	if err != nil {
+		return notebookWritten{}, err
+	}
+	w := notebookWriter{held: held, req: observer.Request{Identity: held.Identity, Revision: revision, RequestID: key}}
+	if entry != "" {
+		id := held.Identity.Qualify(entry)
+		if w.entry, err = m.Entry(id); errors.Is(err, observer.ErrNoEntry) {
+			return notebookWritten{}, &ledger.WeftRefusal{Code: "notebook_entry_not_found", Message: entryNotFound(id, held.Identity)}
+		} else if err != nil {
+			return notebookWritten{}, err
+		}
+	}
+	if current := m.Revision(); current != revision {
+		return notebookWritten{}, staleNotebook(held.Identity, current, revision)
+	}
+	if w.entry != nil && w.entry.State == observer.StateRetired {
+		return notebookWritten{}, retiredEntry(w.entry.ID)
+	}
+	if w.operator, err = operator(); err != nil {
+		return notebookWritten{}, err
+	}
+	status, fields, err := write(w)
+	if err != nil {
+		return notebookWritten{}, s.notebookRefusal(ctx, held, w.entry, revision, err)
+	}
+	after, err := held.Read(ctx)
+	if err != nil {
+		return notebookWritten{}, err
+	}
+	e, err := after.Entry(fields["entry"].(string))
+	if err != nil {
+		return notebookWritten{}, err
+	}
+	fields["entry"], fields["revision"] = entryView(after, e), after.Revision()
+	return notebookWritten{identity: held.Identity, entry: e.ID, revision: after.Revision(), status: status, fields: fields}, nil
 }
 
 func staleNotebook(identity observer.Identity, current, read int64) error {

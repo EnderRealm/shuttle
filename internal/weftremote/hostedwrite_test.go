@@ -18,6 +18,7 @@ import (
 
 	"shuttle/internal/ledger"
 	"shuttle/internal/observer"
+	"shuttle/internal/tkclient"
 	"shuttle/internal/tkclient/tkservertest"
 )
 
@@ -523,7 +524,7 @@ func stalledWriteLeavesLedgerWritable(t *testing.T) {
 	if first.raw != second.raw || first.replayed == second.replayed {
 		t.Errorf("twins = %+v and %+v, want one answer and its replay", first, second)
 	}
-	if sent := posts(server); !slices.Equal(sent, []string{tkEdit}) {
+	if sent := posts(server); !slices.Equal(sent, []string{tkclient.ToolEdit}) {
 		t.Errorf("the twins sent %v, want one edit", sent)
 	}
 }
@@ -602,7 +603,7 @@ func reportFiledAsLocal(t *testing.T) {
 // takes up the bug that was begun, though the ticket the Fail names could be
 // failed by then and the book has opened.
 func cutReportIsTakenUp(t *testing.T) {
-	calls := []string{tkApplyAction, tkDiscover, tkApplyAction, tkApplyAction, tkAttach, tkEdit}
+	calls := []string{tkclient.ToolApplyAction, tkclient.ToolDiscover, tkclient.ToolApplyAction, tkclient.ToolApplyAction, tkAttach, tkclient.ToolEdit}
 	body := strings.Replace(failReportBody(failTicket), `"fails": {`, `"book": "`+reportBook+`", "fails": {`, 1)
 	for n := range calls {
 		for _, served := range []bool{true, false} {
@@ -686,7 +687,7 @@ func cutReportKeepsItsBook(t *testing.T) {
 // A Fail of a ticket in testing fails it once, whether the answer to the fail
 // or to the picture's replacement was lost.
 func cutFailFailsOnce(t *testing.T) {
-	for n, call := range []string{tkApplyAction, tkAttach} {
+	for n, call := range []string{tkclient.ToolApplyAction, tkAttach} {
 		t.Run(call, func(t *testing.T) {
 			h := newIntakeHost(t)
 			t.Setenv("HOME", h.root)

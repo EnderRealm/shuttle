@@ -77,8 +77,8 @@ const reasonTicketsNotConfigured = "ticket output is not configured for this obs
 // write made the discovery's ticket.
 //
 // Store and Project are the destination the decision was taken against — the
-// tk store root the ticket was read from and, for a discovery, the project it
-// is created in — persisted with the decision so a resume writes where the
+// tk store root or tk server the ticket was read from and, for a discovery, the
+// project it is created in — persisted with the decision so a resume writes where the
 // decision did, never where the registration points now.
 type observerActionRecord struct {
 	ActionID      string `json:"action_id"`
@@ -126,18 +126,14 @@ func (p *Pipeline) applyObserverActions(ctx context.Context, runID, runDir strin
 	if len(applied.Actions) != len(out.Actions) {
 		return fmt.Errorf("apply record holds %d actions, validated output holds %d", len(applied.Actions), len(out.Actions))
 	}
-	var store ticket.Store
-	root := ""
+	var tickets agentTickets
 	if state.Registration.Tickets != nil {
 		cfg, err := tkconfig.Load(p.Config.Paths.TKConfig)
 		if err != nil {
 			return err
 		}
-		if root, err = cfg.LocalTicketsRoot(); err != nil {
-			return err
-		}
 		identity := state.Definition.Identity
-		store = ticket.WithSource(ticket.NewMultiStore(root), "observer:"+identity.Domain+"/"+identity.Observer)
+		tickets = openTickets(ctx, cfg, "observer:"+identity.Domain+"/"+identity.Observer)
 	}
 	// pkg/ticket warns rather than failing over a skipped file; those go to
 	// the run's logger for the length of the apply, as tktickets does, rather
@@ -152,7 +148,7 @@ func (p *Pipeline) applyObserverActions(ctx context.Context, runID, runDir strin
 		if record.Stage == actionStageRefused || record.Stage == actionStageSettled {
 			continue
 		}
-		err := p.applyObserverAction(ctx, runID, runDir, i, store, root, state, out, applied, action, record)
+		err := p.applyObserverAction(ctx, runID, runDir, i, tickets, state, out, applied, action, record)
 		if errors.Is(err, errActionFailed) {
 			failed = errors.Join(failed, err)
 			continue
@@ -172,7 +168,7 @@ func (p *Pipeline) applyObserverActions(ctx context.Context, runID, runDir strin
 	return failed
 }
 
-func (p *Pipeline) applyObserverAction(ctx context.Context, runID, runDir string, index int, store ticket.Store, root string, state *observerRunState, out *validatedObserverOutput, applied *observerApplied, action *observercontract.Action, record *observerActionRecord) error {
+func (p *Pipeline) applyObserverAction(ctx context.Context, runID, runDir string, index int, store agentTickets, state *observerRunState, out *validatedObserverOutput, applied *observerApplied, action *observercontract.Action, record *observerActionRecord) error {
 	tickets := state.Registration.Tickets
 	assessment := authorizingAssessment(out, action.QuestionID)
 	refuse := func(reason string) error {
@@ -211,7 +207,7 @@ func (p *Pipeline) applyObserverAction(ctx context.Context, runID, runDir string
 		// when the claim commits but its response is lost: the record already
 		// holds the decision, so the resume replays the claim under the
 		// recorded request id instead of deciding again from a fresh read.
-		record.Store = root
+		record.Store = store.where()
 		if action.Kind == observercontract.ActionTicketOpen {
 			record.Project = tickets.DiscoveryProject
 			if err := discoveryTarget(store, tickets, action, assessment.Finding, record); err != nil {
@@ -245,7 +241,7 @@ func (p *Pipeline) applyObserverAction(ctx context.Context, runID, runDir string
 		// authorizes it, or without the read the write is held against: the
 		// in-flight action is left for a reconciliation that can.
 		return fmt.Errorf("action %s is %s but the configuration or retained output no longer authorizes it", action.ID, record.Stage)
-	} else if record.Store != root || (action.Kind == observercontract.ActionTicketOpen && record.Project != tickets.DiscoveryProject) {
+	} else if record.Store != store.where() || (action.Kind == observercontract.ActionTicketOpen && record.Project != tickets.DiscoveryProject) {
 		// The decision — the duplicate search, the finding key's scope, the
 		// precondition — was taken against one store and project. A
 		// registration that now names another is not followed: the finding
@@ -255,7 +251,7 @@ func (p *Pipeline) applyObserverAction(ctx context.Context, runID, runDir string
 		if action.Kind == observercontract.ActionTicketOpen {
 			recorded, configured = record.Project, tickets.DiscoveryProject
 		}
-		return fail(fmt.Sprintf("destination changed since the decision: recorded %s at %s, configured %s at %s", recorded, record.Store, configured, root))
+		return fail(fmt.Sprintf("destination changed since the decision: recorded %s at %s, configured %s at %s", recorded, record.Store, configured, store.where()))
 	}
 	if record.Stage == actionStageDecided {
 		record.Outcome, record.Reason = "", ""
@@ -276,7 +272,10 @@ func (p *Pipeline) applyObserverAction(ctx context.Context, runID, runDir string
 		}
 	}
 	if record.Stage == actionStageClaimed {
-		p.writeObserverTicket(store, runID, state.Definition.Identity, tickets, action, assessment, record)
+		record.Outcome, record.Reason = "", ""
+		if err := p.writeObserverTicket(store, runID, state.Definition.Identity, tickets, action, assessment, record); err != nil {
+			return fail("write ticket: " + err.Error())
+		}
 		record.Stage = actionStageWritten
 		if err := writeObserverApplied(p, runID, runDir, applied); err != nil {
 			return err
@@ -567,28 +566,30 @@ func notebookRefusal(err error) bool {
 // the record with the receipt outcome. Notes are the whole write surface: a
 // note on the entry's ticket, the reopen, release or finish transition tk
 // permits, or a backlog ticket a discovery creates. No description, acceptance
-// or design is edited on any path.
-func (p *Pipeline) writeObserverTicket(store ticket.Store, runID string, identity observercontract.Identity, tickets *config.ObserverTickets, action *observercontract.Action, assessment *observercontract.Assessment, record *observerActionRecord) {
+// or design is edited on any path. An error is a write the tk server did not
+// answer for: it has no outcome to settle, so the action stays claimed and a
+// reconciliation sends the same write again, which tk replays if it landed.
+func (p *Pipeline) writeObserverTicket(store agentTickets, runID string, identity observercontract.Identity, tickets *config.ObserverTickets, action *observercontract.Action, assessment *observercontract.Assessment, record *observerActionRecord) error {
 	var result *ticket.ActionResult
 	var err error
 	switch action.Kind {
 	case observercontract.ActionTicketNote:
-		result, err = ticket.ApplyAction(store, ticket.ActionRequest{
+		result, err = store.applyAction(ticket.ActionRequest{
 			ID: action.Ticket, ActionID: action.ID, Precondition: record.Precondition,
 			Note: observerNoteText(runID, identity, action, assessment), Transition: ticket.TransitionNone,
 		})
 	case observercontract.ActionTicketReopen:
-		result, err = ticket.ApplyAction(store, ticket.ActionRequest{
+		result, err = store.applyAction(ticket.ActionRequest{
 			ID: action.Ticket, ActionID: observerReopenActionID, Precondition: record.Precondition,
 			Note: observerNoteText(runID, identity, action, assessment), Transition: ticket.TransitionReopen,
 		})
 	case observercontract.ActionTicketRelease:
-		result, err = ticket.ApplyAction(store, ticket.ActionRequest{
+		result, err = store.applyAction(ticket.ActionRequest{
 			ID: action.Ticket, ActionID: observerReleaseActionID, Precondition: record.Precondition,
 			Note: observerNoteText(runID, identity, action, assessment), Transition: ticket.TransitionRelease,
 		})
 	case observercontract.ActionTicketFinish:
-		result, err = ticket.ApplyAction(store, ticket.ActionRequest{
+		result, err = store.applyAction(ticket.ActionRequest{
 			ID: action.Ticket, ActionID: observerFinishActionID, Precondition: record.Precondition,
 			Note: observerNoteText(runID, identity, action, assessment), Transition: ticket.TransitionFinish,
 		})
@@ -596,7 +597,10 @@ func (p *Pipeline) writeObserverTicket(store ticket.Store, runID string, identit
 		result, err = p.discoverObserverTicket(store, runID, identity, tickets, action, assessment, record)
 	default:
 		record.Outcome, record.Reason, record.At = observercontract.ReceiptFailed, fmt.Sprintf("unsupported action kind %q", action.Kind), stamp(p.now())
-		return
+		return nil
+	}
+	if errors.Is(err, errWriteUnanswered) {
+		return err
 	}
 	if err == nil {
 		record.Outcome, record.Replayed, record.At = observercontract.ReceiptApplied, result.Replayed, result.Receipt.At
@@ -606,10 +610,11 @@ func (p *Pipeline) writeObserverTicket(store ticket.Store, runID string, identit
 			record.Created = record.Related == "" && (!result.Replayed || record.Prior == "")
 		}
 		record.Reference = record.Ticket + "@" + result.Receipt.At
-		return
+		return nil
 	}
 	record.Outcome, record.Reason = tkWriteOutcome(action.Kind, err)
 	record.At = stamp(p.now())
+	return nil
 }
 
 // tkWriteOutcome is the receipt outcome and reason a failed tk write of an
@@ -641,8 +646,9 @@ func tkWriteOutcome(kind string, err error) (string, string) {
 // validated observation and the request id and reads no clock, so a repeat of
 // the same door call composes the same note and tk answers it as a replay;
 // another person's observation composes another and is refused by the
-// ticket's receipt, as a second observer release is.
-func ReleaseObserved(cfg *config.Config, entry *observercontract.Entry, observation *observercontract.Assessment, requestID string) observercontract.DoorRelease {
+// ticket's receipt, as a second observer release is. ctx bounds the requests
+// it makes of a tk server.
+func ReleaseObserved(ctx context.Context, cfg *config.Config, entry *observercontract.Entry, observation *observercontract.Assessment, requestID string) observercontract.DoorRelease {
 	action := &observercontract.Action{
 		Kind: observercontract.ActionTicketRelease, QuestionID: entry.ID, Ticket: entryProvenance(entry),
 	}
@@ -664,12 +670,8 @@ func ReleaseObserved(cfg *config.Config, entry *observercontract.Entry, observat
 	if err != nil {
 		return failed("tk config: " + err.Error())
 	}
-	root, err := tk.LocalTicketsRoot()
-	if err != nil {
-		return failed(err.Error())
-	}
 	identity := entry.Identity
-	store := ticket.WithSource(ticket.NewMultiStore(root), "observer-door:"+identity.Domain+"/"+identity.Observer)
+	store := openTickets(ctx, tk, "observer-door:"+identity.Domain+"/"+identity.Observer)
 	t, err := store.Get(action.Ticket)
 	if err != nil {
 		return failed("read ticket: " + err.Error())
@@ -677,7 +679,7 @@ func ReleaseObserved(cfg *config.Config, entry *observercontract.Entry, observat
 	if reason := releasePrecondition(action, t); reason != "" {
 		return refused(reason)
 	}
-	_, err = ticket.ApplyAction(store, ticket.ActionRequest{
+	_, err = store.applyAction(ticket.ActionRequest{
 		ID: action.Ticket, ActionID: observerReleaseActionID, Precondition: t.Precondition(),
 		Note: personReleaseNote(entry, observation, requestID), Transition: ticket.TransitionRelease,
 	})
@@ -718,7 +720,7 @@ func personReleaseNote(entry *observercontract.Entry, observation *observercontr
 // retry performs the same write. A ticket already created under the key is
 // answered by the key rather than by the search — the ticket it created would
 // otherwise be found as its own duplicate.
-func discoveryTarget(store ticket.Store, tickets *config.ObserverTickets, action *observercontract.Action, finding *observercontract.Finding, record *observerActionRecord) error {
+func discoveryTarget(store agentTickets, tickets *config.ObserverTickets, action *observercontract.Action, finding *observercontract.Finding, record *observerActionRecord) error {
 	all, err := store.List()
 	if err != nil {
 		return fmt.Errorf("search %s for a related ticket: %w", tickets.DiscoveryProject, err)
@@ -744,15 +746,15 @@ func discoveryTarget(store ticket.Store, tickets *config.ObserverTickets, action
 // evidence as a note under the action's own id on the related ticket, else
 // the creation under the finding key, which answers a retry with the ticket
 // the key already created.
-func (p *Pipeline) discoverObserverTicket(store ticket.Store, runID string, identity observercontract.Identity, tickets *config.ObserverTickets, action *observercontract.Action, assessment *observercontract.Assessment, record *observerActionRecord) (*ticket.ActionResult, error) {
+func (p *Pipeline) discoverObserverTicket(store agentTickets, runID string, identity observercontract.Identity, tickets *config.ObserverTickets, action *observercontract.Action, assessment *observercontract.Assessment, record *observerActionRecord) (*ticket.ActionResult, error) {
 	if record.Related != "" {
 		record.Reason = fmt.Sprintf("related ticket %s noted instead of creating", record.Related)
-		return ticket.ApplyAction(store, ticket.ActionRequest{
+		return store.applyAction(ticket.ActionRequest{
 			ID: record.Related, ActionID: action.ID, Precondition: record.Precondition,
 			Note: observerNoteText(runID, identity, action, assessment), Transition: ticket.TransitionNone,
 		})
 	}
-	return ticket.CreateDiscovery(store, observerDiscovery(p.now(), identity, tickets, action, assessment))
+	return store.discover(observerDiscovery(p.now(), identity, tickets, action, assessment))
 }
 
 // relatedTicket is the candidate whose title shares the most query terms,

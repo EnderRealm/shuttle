@@ -713,18 +713,26 @@ func TestHostedOperatorMutations(t *testing.T) {
 	t.Run("report kept", unfilableReportIsKept)
 }
 
-// A report waiting to be groomed on a hosted machine is left as it is: no run
-// is claimed, so none of its attempts is spent.
+// A report waiting to be groomed while the tk server is away is left as it is:
+// no run is claimed, so none of its attempts is spent. It is groomed there once
+// the server is back.
 func TestHostedGroomSpendsNoAttempt(t *testing.T) {
 	h := newGroomHost(t)
 	h.filed()
 	server := host(t, h.central, h.tkConfig)
 	h.writeFixture(groomFixture)
-	runID, err := h.pipeline.GroomReport(context.Background(), h.def, reportID, ledger.TriggerReport, h.claim)
-	if runID != "" || err == nil || !strings.Contains(err.Error(), "tk is hosted at "+server.URL) {
-		t.Fatalf("groom on a hosted machine = %q, %v", runID, err)
+	server.Stop()
+	if h.service.groomFiledReports(context.Background()) || !strings.Contains(h.logs.String(), "is not groomed yet") {
+		t.Fatalf("a groom with the tk server away was not left to retry: %s", h.logs.String())
 	}
 	if stored := h.stored(reportID); stored.GroomAttempts != 0 || stored.GroomedAt != "" || len(h.groomRuns()) != 0 {
 		t.Fatalf("stored = attempts %d groomed_at %q, %d runs, want it untouched", stored.GroomAttempts, stored.GroomedAt, len(h.groomRuns()))
+	}
+	server.Run()
+	if !h.service.groomFiledReports(context.Background()) {
+		t.Fatalf("the groom was left to retry with the tk server back: %s", h.logs.String())
+	}
+	if got, stored := h.ticket(), h.stored(reportID); got.Extra[reportStateField] != reportStateGroomed || stored.GroomAttempts != 1 || stored.GroomedAt == "" {
+		t.Fatalf("ticket is %q, stored = attempts %d groomed_at %q, want it groomed in one attempt", got.Extra[reportStateField], stored.GroomAttempts, stored.GroomedAt)
 	}
 }

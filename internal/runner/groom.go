@@ -141,14 +141,13 @@ func (p *Pipeline) GroomReport(ctx context.Context, def *agentdef.Definition, re
 	if stored.GroomedAt != "" {
 		return "", fmt.Errorf("report %s was groomed at %s", reportID, stored.GroomedAt)
 	}
-	// Ahead of the claim, so a report waiting on a machine whose tickets are
-	// hosted spends none of its attempts.
-	if tk, err := tkconfig.Load(p.Config.Paths.TKConfig); err == nil {
-		if _, err := tk.LocalTicketsRoot(); err != nil {
-			return "", fmt.Errorf("groom report %s: %w", reportID, err)
-		}
+	// Ahead of the claim, so a report waiting on a tk server that is away
+	// spends none of its attempts.
+	groomedAt, err := p.groomedTicket(ctx, stored)
+	if err != nil {
+		return "", fmt.Errorf("groom report %s: %w", reportID, err)
 	}
-	if groomedAt := p.groomedTicket(stored); groomedAt != "" {
+	if groomedAt != "" {
 		if err := p.Ledger.RecordSnagReportGroomed(reportID, groomedAt); err != nil {
 			return "", err
 		}
@@ -167,9 +166,12 @@ func (p *Pipeline) GroomReport(ctx context.Context, def *agentdef.Definition, re
 		written, err = p.groom(ctx, def, row, stored)
 	}
 	if err != nil {
-		if written {
+		switch {
+		case written:
 			p.logger().Printf("snag groom: report %s run %s: failed after the groom was written to %s; the next groom records it: %v", reportID, row.ID, stored.Ticket, err)
-		} else {
+		case errors.Is(err, errWriteUnanswered):
+			p.logger().Printf("snag groom: report %s run %s: failed, and %s may be groomed; the next groom reads it: %v", reportID, row.ID, stored.Ticket, err)
+		default:
 			p.logger().Printf("snag groom: report %s run %s: failed, the ticket stays as filed: %v", reportID, row.ID, err)
 		}
 		return row.ID, err
@@ -181,24 +183,27 @@ func (p *Pipeline) GroomReport(ctx context.Context, def *agentdef.Definition, re
 // groomedTicket is when a groom wrote the report's ticket, where the ticket
 // already carries the report in ReportStateGroomed: a run that failed after
 // its write leaves the ledger behind the ticket. It is "" otherwise, and where
-// the ticket cannot be read, which the run then reports.
-func (p *Pipeline) groomedTicket(stored *ledger.SnagReport) string {
+// the ticket cannot be read, which the run then reports. A tk server that
+// cannot be read is an error instead: no run could groom the ticket.
+func (p *Pipeline) groomedTicket(ctx context.Context, stored *ledger.SnagReport) (string, error) {
 	tk, err := tkconfig.Load(p.Config.Paths.TKConfig)
 	if err != nil {
-		return ""
+		return "", nil
 	}
-	root, err := tk.LocalTicketsRoot()
+	t, err := openTickets(ctx, tk, "").Get(stored.Ticket)
 	if err != nil {
-		return ""
+		if tk.Hosted() && !errors.Is(err, errTicketNotFound) {
+			return "", err
+		}
+		return "", nil
 	}
-	t, err := ticket.NewMultiStore(root).Get(stored.Ticket)
-	if err != nil || t.Extra[ReportField] != stored.ID || t.Extra[ReportStateField] != ReportStateGroomed {
-		return ""
+	if t.Extra[ReportField] != stored.ID || t.Extra[ReportStateField] != ReportStateGroomed {
+		return "", nil
 	}
 	if at := t.Extra[ReportGroomedAtField]; at != "" {
-		return at
+		return at, nil
 	}
-	return p.now().UTC().Format(groomedAtLayout)
+	return p.now().UTC().Format(groomedAtLayout), nil
 }
 
 // claimGroom claims the current second for agent through claim, or the next
@@ -262,12 +267,8 @@ func (p *Pipeline) groom(ctx context.Context, def *agentdef.Definition, row *led
 	if err := directory(repository); err != nil {
 		return false, p.fail(run, row.ID, failure.Preflight, fmt.Errorf("project %s's repository: %w", fields.Project, err), ledger.Result{}, record)
 	}
-	root, err := tk.LocalTicketsRoot()
-	if err != nil {
-		return false, p.fail(run, row.ID, failure.Preflight, err, ledger.Result{}, record)
-	}
-	store := ticket.WithSource(ticket.NewMultiStore(root), def.Name+":"+row.ID)
-	filed, err := store.Get(stored.Ticket)
+	tickets := openTickets(ctx, tk, def.Name+":"+row.ID)
+	filed, err := tickets.Get(stored.Ticket)
 	if err == nil {
 		err = groomable(filed, stored.ID)
 	}
@@ -306,7 +307,7 @@ func (p *Pipeline) groom(ctx context.Context, def *agentdef.Definition, row *led
 		return false, p.fail(run, row.ID, failure.Output, err, result, record)
 	}
 	groomedAt := p.now().UTC().Format(groomedAtLayout)
-	if err := writeGroom(store, stored.Ticket, stored.ID, out, groomedAt); err != nil {
+	if err := writeGroom(tickets, stored.Ticket, stored.ID, out, groomedAt); err != nil {
 		return false, p.fail(run, row.ID, failure.Output, fmt.Errorf("ticket %s: %w", stored.Ticket, err), result, record)
 	}
 	if err := p.Ledger.RecordSnagReportGroomed(stored.ID, groomedAt); err != nil {
@@ -461,12 +462,18 @@ func groomLine(value, name string) error {
 	return nil
 }
 
+// groomEdit is what a groom writes on its ticket besides ReportStateGroomed.
+// design is "" where the groom assumed nothing, which leaves the ticket's.
+type groomEdit struct {
+	title, why, design, acceptance, groomedAt string
+}
+
 // writeGroom rewrites the report's ticket from out: its title, the why as its
 // description, the criteria as its acceptance and the assumptions as its
-// design, and marks it groomed at groomedAt. The ticket is re-read under tk's
-// lock and written only while it is still the report's, in
+// design, and marks it groomed at groomedAt. The ticket is re-read for the
+// write and written only while it is still the report's, in
 // ReportStateGrooming; nothing else on it is touched.
-func writeGroom(store ticket.Store, ticketID, reportID string, out *groomOutput, groomedAt string) error {
+func writeGroom(tickets agentTickets, ticketID, reportID string, out *groomOutput, groomedAt string) error {
 	var acceptance strings.Builder
 	for _, c := range out.Criteria {
 		acceptance.WriteString("- " + strings.TrimSpace(c.Text) + "\n")
@@ -481,19 +488,10 @@ func writeGroom(store ticket.Store, ticketID, reportID string, out *groomOutput,
 	for _, a := range out.Assumptions {
 		design.WriteString("- " + strings.TrimSpace(a) + "\n")
 	}
-	_, err := ticket.Mutate(store, ticketID, func(t *ticket.Ticket) error {
-		if err := groomable(t, reportID); err != nil {
-			return err
-		}
-		t.Title = strings.TrimSpace(out.Title)
-		t.Body = ticket.UpdateSection(t.Body, "", strings.TrimSpace(out.Why))
-		if design.Len() > 0 {
-			t.Body = ticket.UpdateSection(t.Body, "Design", strings.TrimSuffix(design.String(), "\n"))
-		}
-		t.Body = ticket.UpdateSection(t.Body, "Acceptance Criteria", strings.TrimSuffix(acceptance.String(), "\n"))
-		t.Extra[ReportStateField] = ReportStateGroomed
-		t.Extra[ReportGroomedAtField] = groomedAt
-		return nil
+	return tickets.groom(ticketID, reportID, groomEdit{
+		title: strings.TrimSpace(out.Title), why: strings.TrimSpace(out.Why),
+		design:     strings.TrimSuffix(design.String(), "\n"),
+		acceptance: strings.TrimSuffix(acceptance.String(), "\n"),
+		groomedAt:  groomedAt,
 	})
-	return err
 }

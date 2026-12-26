@@ -25,17 +25,11 @@ func TestLoadHosted(t *testing.T) {
 	if err != nil || local.Hosted() {
 		t.Fatalf("a config with no server = %+v, %v", local, err)
 	}
-	if root, err := local.LocalTicketsRoot(); err != nil || root != "/store/tickets" {
-		t.Fatalf("local tickets root = %q, %v", root, err)
-	}
 
 	hosted, err := load("server: https://tk.example.com/\n")
 	if err != nil || !hosted.Hosted() || hosted.Server != "https://tk.example.com" ||
 		hosted.ServerTokenFile != filepath.Join(dir, "server-token") {
 		t.Fatalf("a config naming a server = %+v, %v", hosted, err)
-	}
-	if root, err := hosted.LocalTicketsRoot(); root != "" || err == nil || !strings.Contains(err.Error(), "tk is hosted at https://tk.example.com") {
-		t.Fatalf("local tickets root of a hosted machine = %q, %v", root, err)
 	}
 
 	for body, want := range map[string]string{

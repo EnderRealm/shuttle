@@ -168,7 +168,7 @@ exits 1 without printing it a second time; shuttle status shows the record.`,
 					return runner.HeldNotebook(home, cfg, identity)
 				},
 				Release: func(entry *observercontract.Entry, observation *observercontract.Assessment, requestID string) observercontract.DoorRelease {
-					return runner.ReleaseObserved(cfg, entry, observation, requestID)
+					return runner.ReleaseObserved(context.Background(), cfg, entry, observation, requestID)
 				},
 				Push: func(ctx context.Context, identity observercontract.Identity) (string, error) {
 					return runner.PushHeldNotebook(ctx, home, cfg, identity)

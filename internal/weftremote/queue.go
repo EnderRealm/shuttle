@@ -81,7 +81,8 @@ func refusalStatus(code string) int {
 // the commit has its turn (currentCatalog). prepare sets read only with a
 // commit that uses now; while it is nil tk is not asked again. A ticket write
 // on the tk server sets write instead, which reads the server, writes it and
-// reads it back at the same point, for the commit to record.
+// reads it back at the same point, for the commit to record. So does a notebook
+// write, whose release may be one.
 type commitCatalog struct {
 	read, now *catalog
 	write     func() error
@@ -100,7 +101,7 @@ func (s *Service) mutateV2(w http.ResponseWriter, r *http.Request, prepare func(
 }
 
 // mutateV2Current is mutateV2 for a request whose commit admits or dispatches
-// on on.now, or writes a ticket.
+// on on.now, or writes a ticket or a notebook.
 func (s *Service) mutateV2Current(w http.ResponseWriter, r *http.Request, on *commitCatalog, prepare func(body []byte, key string) (v2Commit, error)) {
 	s.mutateV2Limit(w, r, maxRequestBytes, on, prepare)
 }

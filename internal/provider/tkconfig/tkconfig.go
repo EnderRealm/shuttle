@@ -150,16 +150,6 @@ func (c Config) TicketsRoot() string {
 	return filepath.Join(c.CentralRoot, "tickets")
 }
 
-// LocalTicketsRoot is TicketsRoot for a caller that opens the store itself. On
-// a hosted machine it is refused: the clone central_root may still name would
-// answer with stale tickets and take writes no other client sees.
-func (c Config) LocalTicketsRoot() (string, error) {
-	if c.Hosted() {
-		return "", fmt.Errorf("tk is hosted at %s and shuttle does not serve this path there yet; no local store was opened in its place", c.Server)
-	}
-	return c.TicketsRoot(), nil
-}
-
 // StateDir is where pkg/ticket writes a project's mutations.jsonl and tk's
 // journal its commits.jsonl. Derived from the config's own directory rather
 // than $HOME so the two always name the same tree.

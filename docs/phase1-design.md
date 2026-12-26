@@ -169,7 +169,8 @@ project's repository from tk's config, which the sandbox and the read rules open
 the run directory; it writes `out/groom.json` (`title`, `why`, `criteria` each with an
 optional `test` or `verify`, `assumptions`) and nothing else. The harness refuses any
 other key, a missing one, a blank title or why, or no criterion, and rewrites the ticket
-through `pkg/ticket.Mutate` while it is still the report's in `report-state: grooming`:
+through `pkg/ticket.Mutate`, or on a hosted machine the tk server's `ticket_edit` (§8.4),
+while it is still the report's in `report-state: grooming`:
 title, description (the why), acceptance (the criteria), design (the assumptions) and
 `report-state: groomed` with `report-groomed-at`; never its status or any other field.
 `outputs.groom` is not the reserved `ticket_create` or `ticket_note` (§16): it writes one
@@ -796,16 +797,33 @@ the same refusal. There is no fallback to a local store:
   then its report fields. A ticket that carries those is filed whole. One without
   them is found by the report's id on the next pass and finished. A report the
   server does not take is kept with the reason and tried again.
-- Every write names a `source`, `TK_SOURCE` or `human` as a local write is
-  attributed, and tk records it as `<client>/<source>`. The server takes one only
-  from a delegate, so its clients file must mark shuttle's client
-  `delegate: true`. From any other client each write is refused, and there is no
-  fallback to writing without a source.
+- A groom reads the ticket before it claims a run, so a server that is away or
+  whose graph is incomplete spends none of the report's attempts. It is written
+  as one edit held to the `precondition` of a fresh read. Where another client
+  changed the ticket in between, the ticket is read and judged again, up to five
+  times, so the model run is not lost to an unrelated edit. A groom whose answer
+  was lost is found on the ticket by the next pass.
+- An observer's actions, and the release a person's observation authorizes, are
+  judged on a fresh read and written under the action ids and finding keys a
+  local store takes. A run's write the server did not answer for leaves its
+  action claimed and fails the run, and `shuttle reconcile` sends it again,
+  which tk replays if it landed. The server's URL is the destination recorded
+  with the decision, so a reconciliation after the config moved to a local store
+  or another server is refused rather than redirected.
+- An operator's observation through the weft service, with the release it may
+  apply, is made under the state lock before the ledger transaction opens, and
+  the release has ten seconds, as a ticket write has.
+- Every write names a `source`, and tk records it as `<client>/<source>`: an
+  operator's or a report's is `TK_SOURCE` or `human`, as a local write is
+  attributed, a groom's `<agent>:<run id>`, an observer's
+  `observer:<domain>/<observer>` and a person's release
+  `observer-door:<domain>/<observer>`. The server takes one only from a delegate,
+  so its clients file must mark shuttle's client `delegate: true`. From any other
+  client each write is refused, and there is no fallback to writing without a
+  source.
 - The server must run a tk that takes timestamps and JSON as extra-field values
-  (ticket/accept-timestamps-json-899c), which reopen decisions and report moves
-  write.
-- Grooming, and the actions of an observer with a `tickets` scope, are not served
-  there yet: each fails saying so.
+  (ticket/accept-timestamps-json-899c), which reopen decisions, report moves and
+  grooms write.
 
 `~/.ticket/state` stays on the machine: `tk-journal` and the mutation log below
 hold what this machine wrote itself. A write made through the tk server is in the

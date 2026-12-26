@@ -12,6 +12,7 @@ import (
 	"shuttle/internal/ledger"
 	"shuttle/internal/provider/tkconfig"
 	"shuttle/internal/sandbox"
+	"shuttle/internal/tkclient"
 )
 
 // folderRef is a directory as a request names one: by folder handle (§9.2),
@@ -115,7 +116,7 @@ func readTrialStore(root string) (*ticket.Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	if problems := snapshotProblems(snap); len(problems) > 0 {
+	if problems := tkclient.SnapshotProblems(snap); len(problems) > 0 {
 		return nil, &incompleteReadError{diagnostics: problems}
 	}
 	return snap, nil

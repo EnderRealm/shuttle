@@ -212,9 +212,9 @@ func validateObserverRegistration(registration config.Observer, runtimeKind, tkC
 	return nil
 }
 
-// validateObserverTickets checks the ticket write scope and that the tk store
-// it names can be opened: a scope that names projects nothing can write to is
-// a refusal before the model runs, not a refused action after it.
+// validateObserverTickets checks the ticket write scope and that the tk config
+// naming where it writes loads: a scope that names projects nothing can write
+// to is a refusal before the model runs, not a refused action after it.
 func validateObserverTickets(tickets *config.ObserverTickets, tkConfig string) error {
 	if len(tickets.Projects) == 0 {
 		return errors.New("tickets.projects: at least one project is required")
@@ -235,12 +235,8 @@ func validateObserverTickets(tickets *config.ObserverTickets, tkConfig string) e
 	if !filepath.IsAbs(tkConfig) {
 		return fmt.Errorf("tickets: paths.tk_config %q must be an absolute path to the tk config", tkConfig)
 	}
-	cfg, err := tkconfig.Load(tkConfig)
-	if err != nil {
+	if _, err := tkconfig.Load(tkConfig); err != nil {
 		return fmt.Errorf("tickets: paths.tk_config: %w", err)
-	}
-	if _, err := cfg.LocalTicketsRoot(); err != nil {
-		return fmt.Errorf("tickets: %w", err)
 	}
 	return nil
 }

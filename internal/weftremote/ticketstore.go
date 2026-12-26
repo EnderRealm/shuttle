@@ -14,13 +14,8 @@ import (
 	"shuttle/internal/tkclient"
 )
 
-// The operations of the tk server's /api the host writes tickets through.
-const (
-	tkEdit        = "ticket_edit"
-	tkApplyAction = "ticket_apply_action"
-	tkAttach      = "ticket_attach"
-	tkDiscover    = "ticket_discover"
-)
+// tkAttach is the operation of the tk server's /api that sets an attachment.
+const tkAttach = "ticket_attach"
 
 // ticketStore is where the host reads and writes a ticket: the local store, or
 // on a hosted machine the tk server. What a write is judged on and what it
@@ -110,27 +105,15 @@ func (h *hostedTickets) saveEdit(t *ticket.Ticket, statusSet bool) ([]string, er
 	var edited struct {
 		ClosedChildren []string `json:"closed_children"`
 	}
-	err := h.call(tkEdit, args, &edited)
+	err := h.call(tkclient.ToolEdit, args, &edited)
 	return edited.ClosedChildren, err
 }
 
 // applyAction carries the action's id, so one tk has already applied is
 // answered as recorded.
 func (h *hostedTickets) applyAction(req ticket.ActionRequest) error {
-	args := map[string]any{"id": req.ID, "action_id": req.ActionID, "note": req.Note}
-	if req.Precondition != "" {
-		args["precondition"] = req.Precondition
-	}
-	if req.Transition != ticket.TransitionNone {
-		args["transition"] = req.Transition
-	}
-	if len(req.Checks) > 0 {
-		args["checks"] = req.Checks
-	}
-	if req.Mark != "" {
-		args["mark"] = req.Mark
-	}
-	return h.call(tkApplyAction, args, nil)
+	_, err := h.client.ApplyAction(h.ctx, writeSource(), req)
+	return err
 }
 
 func (h *hostedTickets) attach(id string, a ticket.Attachment) error {
@@ -141,25 +124,17 @@ func (h *hostedTickets) attach(id string, a ticket.Attachment) error {
 // created with the same content. It takes the fields the key's digest covers
 // and no others: t's notes, attachments and extra fields are later calls.
 func (h *hostedTickets) discover(t *ticket.Ticket, key string) (string, error) {
-	project, _ := ticket.ParseNamespacedID(t.ID)
-	args := map[string]any{"finding_key": key, "project": project, "title": t.Title, "description": t.Body,
-		"type": t.Type, "priority": t.Priority}
-	if t.Parent != "" {
-		args["parent"] = t.Parent
+	result, err := h.client.Discover(h.ctx, writeSource(), ticket.DiscoveryRequest{FindingKey: key, Ticket: t})
+	if err != nil {
+		return "", err
 	}
-	var created struct {
-		Ticket struct {
-			ID string `json:"id"`
-		} `json:"ticket"`
-	}
-	err := h.call(tkDiscover, args, &created)
-	return created.Ticket.ID, err
+	return result.Ticket.ID, nil
 }
 
 // setExtra sets the ticket's extra fields on whatever state it holds, for a
 // write that decides nothing on what it read.
 func (h *hostedTickets) setExtra(id string, set map[string]string) error {
-	return h.call(tkEdit, map[string]any{"id": id, "set": set}, nil)
+	return h.call(tkclient.ToolEdit, map[string]any{"id": id, "set": set}, nil)
 }
 
 // discovered is every ticket of project created under the finding key.
@@ -179,11 +154,15 @@ func (h *hostedTickets) discovered(project, key string) []*ticket.Ticket {
 	return found
 }
 
-// call names the source a local write is attributed to, which the server
+// writeSource is the source a local write is attributed to, which the server
 // records as <client>/<source>. It takes one only from a client its clients
 // file marks a delegate and refuses the write from any other.
+func writeSource() string {
+	return cmp.Or(strings.TrimSpace(os.Getenv(ticket.SourceEnv)), ticket.SourceHuman)
+}
+
 func (h *hostedTickets) call(tool string, args map[string]any, out any) error {
-	args["source"] = cmp.Or(strings.TrimSpace(os.Getenv(ticket.SourceEnv)), ticket.SourceHuman)
+	args["source"] = writeSource()
 	return h.client.Call(h.ctx, tool, args, out)
 }
 

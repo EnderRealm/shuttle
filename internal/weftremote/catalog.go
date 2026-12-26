@@ -22,6 +22,7 @@ import (
 	"shuttle/internal/ledger"
 	"shuttle/internal/provider/tkconfig"
 	"shuttle/internal/sandbox"
+	"shuttle/internal/tkclient"
 )
 
 // Project states and unavailability reasons (weft-service/v2 §5.1).
@@ -129,7 +130,7 @@ func (s *Service) readCatalogWithin(ctx context.Context) (*catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	if problems := snapshotProblems(snap); len(problems) > 0 {
+	if problems := tkclient.SnapshotProblems(snap); len(problems) > 0 {
 		return nil, &incompleteReadError{diagnostics: problems}
 	}
 	return s.catalogOf(cfg, store, snap)
@@ -191,16 +192,6 @@ func (s *Service) logLeftOut(c *catalog) {
 		s.log.Printf("weft catalog host=%s: %s registers %q, which is not a project id this contract can serve; it is left out of the catalog",
 			s.hostID, s.cfg.Paths.TKConfig, name)
 	}
-}
-
-// snapshotProblems is why a tk read may not hold every ticket there is, or
-// nothing when it is complete.
-func snapshotProblems(snap *ticket.Snapshot) []string {
-	problems := snap.Diagnostics()
-	if !snap.Complete && len(problems) == 0 {
-		problems = append(problems, "the snapshot reports itself incomplete")
-	}
-	return problems
 }
 
 // repositoriesKey is shuttle's config.json key that binds each hosted project
