@@ -15,7 +15,9 @@ import (
 
 const (
 	// lockedReadTimeout bounds a read of the tk server made while stateMu is
-	// held, which every other request of the host waits behind.
+	// held, which every other request of the host waits behind. No ledger
+	// transaction is open during one, so the store and other processes' writes
+	// to the same file do not wait.
 	lockedReadTimeout = 10 * time.Second
 	// cleanupReadTimeout bounds a read of the tk server a stop, a cancel or a
 	// reap waits behind and goes on without (cleanupDispatch).
@@ -49,11 +51,14 @@ func (s *Service) hostedSnapshot(ctx context.Context, cfg tkconfig.Config) (*tic
 }
 
 // currentCatalog is c as tk reads now, for a commit that admits or dispatches
-// on it under stateMu. A local read is made just before the lock is taken; one
-// of the tk server is a round trip older, and another client may have written
-// since, so the server is asked again and a graph that moved is read whole. A
-// server that cannot answer, or answers incomplete, fails the commit. A
-// bindingCatalog holds nothing of tk's to be current.
+// on it. The caller holds stateMu and has not opened the commit's transaction,
+// which would hold the ledger's write lock for as long as the tk server takes
+// to answer, past the busy_timeout of any other process writing it. A local
+// read is made just before the lock is taken; one of the tk server is a round
+// trip older, and another client may have written since, so the server is asked
+// again and a graph that moved is read whole. A server that cannot answer, or
+// answers incomplete, fails the commit. A bindingCatalog holds nothing of tk's
+// to be current.
 func (s *Service) currentCatalog(c *catalog) (*catalog, error) {
 	if c.store != nil || c.snap == nil {
 		return c, nil

@@ -76,6 +76,14 @@ func refusalStatus(code string) int {
 	return http.StatusConflict
 }
 
+// commitCatalog is the tk read a mutation's commit is judged on: read is
+// prepare's, made outside any lock, and now is that catalog as tk reads once
+// the commit has its turn (currentCatalog). prepare sets read only with a
+// commit that uses now; while it is nil tk is not asked again.
+type commitCatalog struct {
+	read, now *catalog
+}
+
 // mutateV2 is every v2 POST and PUT (§4.2, §6.3): a replay returns the
 // original status and body and does nothing; otherwise prepare validates the
 // body and reads tk outside any lock, and its commit runs in one ledger
@@ -85,11 +93,20 @@ func refusalStatus(code string) int {
 // key's SHA-256, and the entries and runs it touched — never the token or an
 // answer's text.
 func (s *Service) mutateV2(w http.ResponseWriter, r *http.Request, prepare func(body []byte, key string) (v2Commit, error)) {
-	s.mutateV2Limit(w, r, maxRequestBytes, prepare)
+	s.mutateV2Limit(w, r, maxRequestBytes, new(commitCatalog), prepare)
 }
 
-// mutateV2Limit is mutateV2 for a body of at most limit bytes.
-func (s *Service) mutateV2Limit(w http.ResponseWriter, r *http.Request, limit int64, prepare func(body []byte, key string) (v2Commit, error)) {
+// mutateV2Current is mutateV2 for a request whose commit admits or dispatches
+// on on.now.
+func (s *Service) mutateV2Current(w http.ResponseWriter, r *http.Request, on *commitCatalog, prepare func(body []byte, key string) (v2Commit, error)) {
+	s.mutateV2Limit(w, r, maxRequestBytes, on, prepare)
+}
+
+// mutateV2Limit is mutateV2Current for a body of at most limit bytes. on is
+// made current under stateMu and before the transaction opens: the transaction
+// holds SQLite's write lock and the store's one connection, which a slow tk
+// server must not keep from the rest of the host.
+func (s *Service) mutateV2Limit(w http.ResponseWriter, r *http.Request, limit int64, on *commitCatalog, prepare func(body []byte, key string) (v2Commit, error)) {
 	key := r.Header.Get("Idempotency-Key")
 	if !validIdempotencyKey(key) {
 		s.v2Error(w, http.StatusBadRequest, "idempotency_key_missing", "Idempotency-Key must be printable ASCII and at most 128 bytes")
@@ -129,48 +146,58 @@ func (s *Service) mutateV2Limit(w http.ResponseWriter, r *http.Request, limit in
 	)
 	prior = nil
 	s.stateMu.Lock()
-	err = s.store.WeftTx(func(t *ledger.WeftTx) error {
-		recorded, err := t.Request(s.tokenID, key)
-		if err == nil {
-			prior = recorded
-			return nil
+	if on.read != nil {
+		// A key recorded while this request waited for the lock is replayed,
+		// which needs nothing of tk.
+		_, err = s.store.GetWeftRequest(s.tokenID, key)
+		if errors.Is(err, sql.ErrNoRows) {
+			on.now, err = s.currentCatalog(on.read)
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		err = t.Refusable(func() error {
-			var err error
-			outcome, err = commit(t)
-			return err
-		})
-		var refusal *ledger.WeftRefusal
-		var fields map[string]any
-		switch {
-		case errors.As(err, &refusal):
-			status, outcome = refusalStatus(refusal.Code), v2Outcome{}
-			fields = map[string]any{"contract_version": ServiceVersion,
-				"error": map[string]any{"code": refusal.Code, "message": refusal.Message}}
-		case err != nil:
-			return err
-		default:
-			asOf, err := t.AsOf()
-			if err != nil {
+	}
+	if err == nil {
+		err = s.store.WeftTx(func(t *ledger.WeftTx) error {
+			recorded, err := t.Request(s.tokenID, key)
+			if err == nil {
+				prior = recorded
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			status, fields = outcome.status, outcome.fields
-			fields["contract_version"], fields["host_id"], fields["as_of"] = ServiceVersion, s.hostID, asOf
-		}
-		if doc, err = json.Marshal(fields); err != nil {
-			return err
-		}
-		doc = append(doc, '\n')
-		spawn, changes = t.Spawn, t.Changes
-		return t.PutRequest(ledger.WeftRequest{
-			TokenID: s.tokenID, Key: key, Method: r.Method, Path: r.URL.Path,
-			BodySHA: bodySHA, Status: status, Response: doc,
-			CreatedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+			err = t.Refusable(func() error {
+				var err error
+				outcome, err = commit(t)
+				return err
+			})
+			var refusal *ledger.WeftRefusal
+			var fields map[string]any
+			switch {
+			case errors.As(err, &refusal):
+				status, outcome = refusalStatus(refusal.Code), v2Outcome{}
+				fields = map[string]any{"contract_version": ServiceVersion,
+					"error": map[string]any{"code": refusal.Code, "message": refusal.Message}}
+			case err != nil:
+				return err
+			default:
+				asOf, err := t.AsOf()
+				if err != nil {
+					return err
+				}
+				status, fields = outcome.status, outcome.fields
+				fields["contract_version"], fields["host_id"], fields["as_of"] = ServiceVersion, s.hostID, asOf
+			}
+			if doc, err = json.Marshal(fields); err != nil {
+				return err
+			}
+			doc = append(doc, '\n')
+			spawn, changes = t.Spawn, t.Changes
+			return t.PutRequest(ledger.WeftRequest{
+				TokenID: s.tokenID, Key: key, Method: r.Method, Path: r.URL.Path,
+				BodySHA: bodySHA, Status: status, Response: doc,
+				CreatedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+			})
 		})
-	})
+	}
 	s.stateMu.Unlock()
 	if err != nil {
 		if outcome.abandon != nil {
@@ -279,16 +306,6 @@ func (s *Service) dispatchConfig(c *catalog) ledger.WeftDispatch {
 		d.Failed, d.TrialFailed = c.failed, c.trials.failed
 	}
 	return d
-}
-
-// dispatchCurrent is a commit's dispatch, after c was read outside the lock it
-// runs under: against c as tk reads now (currentCatalog).
-func (s *Service) dispatchCurrent(tx *ledger.WeftTx, c *catalog) error {
-	c, err := s.currentCatalog(c)
-	if err != nil {
-		return err
-	}
-	return tx.Dispatch(s.dispatchConfig(c))
 }
 
 // cleanupDispatch is dispatchConfig over a fresh tk read, for a commit that may
@@ -429,30 +446,29 @@ func (s *Service) dispatchWith(c *catalog, owed bool) {
 	var spawn []string
 	var changes []ledger.WeftChange
 	s.stateMu.Lock()
-	err := s.store.WeftTx(func(t *ledger.WeftTx) error {
-		now, err := s.currentCatalog(c)
-		if err != nil {
-			return err
-		}
+	now, err := s.currentCatalog(c)
+	if err == nil {
 		if now != c {
 			c, d = now, s.dispatchConfig(now)
 		}
-		if turned {
-			if err := t.EndFinishedParked(nil, c.finished, c.trials.finished); err != nil {
+		err = s.store.WeftTx(func(t *ledger.WeftTx) error {
+			if turned {
+				if err := t.EndFinishedParked(nil, c.finished, c.trials.finished); err != nil {
+					return err
+				}
+			}
+			if turned || owed {
+				if err := t.CleanFinished(nil, d); err != nil {
+					return err
+				}
+			}
+			if err := t.Dispatch(d); err != nil {
 				return err
 			}
-		}
-		if turned || owed {
-			if err := t.CleanFinished(nil, d); err != nil {
-				return err
-			}
-		}
-		if err := t.Dispatch(d); err != nil {
-			return err
-		}
-		spawn, changes = t.Spawn, t.Changes
-		return nil
-	})
+			spawn, changes = t.Spawn, t.Changes
+			return nil
+		})
+	}
 	s.stateMu.Unlock()
 	if err != nil {
 		// The pass the turn or a miss owed is retried by the next dispatch.
@@ -565,7 +581,8 @@ func (s *Service) admission(key string) ledger.WeftAdmission {
 
 // handleLaunch admits one ticket (§6.3).
 func (s *Service) handleLaunch(w http.ResponseWriter, r *http.Request) {
-	s.mutateV2(w, r, func(body []byte, key string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, key string) (v2Commit, error) {
 		var req struct {
 			ContractVersion string             `json:"contract_version"`
 			Ticket          string             `json:"ticket"`
@@ -605,12 +622,9 @@ func (s *Service) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		if _, err := s.launchProject(c, req.Ticket, *req.RepositoryID); err != nil {
 			return refusedBy(err), nil
 		}
+		on.read = c
 		return func(tx *ledger.WeftTx) (v2Outcome, error) {
-			c, err := s.currentCatalog(c)
-			if err != nil {
-				return v2Outcome{}, err
-			}
-			p, err := s.launchProject(c, req.Ticket, *req.RepositoryID)
+			p, err := s.launchProject(on.now, req.Ticket, *req.RepositoryID)
 			if err != nil {
 				return v2Outcome{}, err
 			}
@@ -620,7 +634,7 @@ func (s *Service) handleLaunch(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return v2Outcome{}, err
 			}
-			if err := tx.Dispatch(s.dispatchConfig(c)); err != nil {
+			if err := tx.Dispatch(s.dispatchConfig(on.now)); err != nil {
 				return v2Outcome{}, err
 			}
 			if entry, err = tx.Entry(entry.ID); err != nil {
@@ -714,7 +728,8 @@ func (s *Service) handleFrontier(w http.ResponseWriter, project, epic string) {
 // the project or the book shows now, at the revision the preview was computed
 // at.
 func (s *Service) handleFrontierSubmit(w http.ResponseWriter, r *http.Request) {
-	s.mutateV2(w, r, func(body []byte, key string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, key string) (v2Commit, error) {
 		var req struct {
 			ContractVersion string   `json:"contract_version"`
 			Project         string   `json:"project"`
@@ -752,7 +767,8 @@ func (s *Service) handleFrontierSubmit(w http.ResponseWriter, r *http.Request) {
 				return refused("revision_conflict", "the book of %s at revision %d admits [%s] and the confirmation named [%s]: preview its frontier again",
 					req.Epic, b.revision, strings.Join(b.admissible, ", "), strings.Join(req.Tickets, ", ")), nil
 			}
-			return s.admitFrontier(v.catalog, req.Epic, b.admissible, key), nil
+			on.read = v.catalog
+			return s.admitFrontier(&on, req.Epic, b.admissible, key), nil
 		}
 		p := v.byName[req.Project]
 		if p == nil {
@@ -767,7 +783,8 @@ func (s *Service) handleFrontierSubmit(w http.ResponseWriter, r *http.Request) {
 			return refused("revision_conflict", "the frontier of %s at catalog revision %d admits [%s] and the confirmation named [%s]. Preview again and confirm what is shown",
 				p.Name, p.Revision, strings.Join(admissible, ", "), strings.Join(req.Tickets, ", ")), nil
 		}
-		return s.admitFrontier(v.catalog, p.Name, admissible, key), nil
+		on.read = v.catalog
+		return s.admitFrontier(&on, p.Name, admissible, key), nil
 	})
 }
 
@@ -777,13 +794,10 @@ func (s *Service) handleFrontierSubmit(w http.ResponseWriter, r *http.Request) {
 // a repository wait behind its holder. Where tk has moved since the frontier
 // was confirmed, one of its tickets that is no longer on it refuses the whole
 // selection.
-func (s *Service) admitFrontier(confirmed *catalog, of string, admissible []string, key string) v2Commit {
+func (s *Service) admitFrontier(on *commitCatalog, of string, admissible []string, key string) v2Commit {
 	return func(tx *ledger.WeftTx) (v2Outcome, error) {
-		c, err := s.currentCatalog(confirmed)
-		if err != nil {
-			return v2Outcome{}, err
-		}
-		if c != confirmed {
+		c := on.now
+		if c != on.read {
 			if err := s.stillOnFrontier(c, of, admissible); err != nil {
 				return v2Outcome{}, err
 			}
@@ -957,7 +971,8 @@ func (s *Service) handleDismissSettled(w http.ResponseWriter, r *http.Request) {
 // handleCapacity sets the cap (§6.1); a raise dispatches in the same
 // transaction.
 func (s *Service) handleCapacity(w http.ResponseWriter, r *http.Request) {
-	s.mutateV2(w, r, func(body []byte, _ string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, _ string) (v2Commit, error) {
 		var req struct {
 			ContractVersion string `json:"contract_version"`
 			Cap             int    `json:"cap"`
@@ -978,11 +993,12 @@ func (s *Service) handleCapacity(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
+		on.read = c
 		return func(tx *ledger.WeftTx) (v2Outcome, error) {
 			if err := tx.SetCapacity(req.Cap, req.Revision); err != nil {
 				return v2Outcome{}, err
 			}
-			if err := s.dispatchCurrent(tx, c); err != nil {
+			if err := tx.Dispatch(s.dispatchConfig(on.now)); err != nil {
 				return v2Outcome{}, err
 			}
 			q, err := tx.Queue(time.Now().Add(-settledEntryWindow))
@@ -995,12 +1011,13 @@ func (s *Service) handleCapacity(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRunCommand(w http.ResponseWriter, r *http.Request, runID, command string) {
-	s.mutateV2(w, r, func(body []byte, key string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, key string) (v2Commit, error) {
 		switch command {
 		case "answer":
-			return s.answerCommit(body, key, runID)
+			return s.answerCommit(&on, body, key, runID)
 		case "dismiss", "fresh":
-			return s.retainedCommit(body, key, runID, command)
+			return s.retainedCommit(&on, body, key, runID, command)
 		}
 		var req revisionRequest
 		if err := decodeV2(body, &req, "revision"); err != nil {
@@ -1042,6 +1059,7 @@ func (s *Service) handleRunCommand(w http.ResponseWriter, r *http.Request, runID
 		if err != nil {
 			return nil, err
 		}
+		on.read = c
 		return func(tx *ledger.WeftTx) (v2Outcome, error) {
 			var entry *ledger.WeftEntry
 			var err error
@@ -1053,7 +1071,7 @@ func (s *Service) handleRunCommand(w http.ResponseWriter, r *http.Request, runID
 			if err != nil {
 				return v2Outcome{}, err
 			}
-			if err := s.dispatchCurrent(tx, c); err != nil {
+			if err := tx.Dispatch(s.dispatchConfig(on.now)); err != nil {
 				return v2Outcome{}, err
 			}
 			if entry, err = tx.Entry(entry.ID); err != nil {
@@ -1068,7 +1086,7 @@ func (s *Service) handleRunCommand(w http.ResponseWriter, r *http.Request, runID
 // queues it (§6.5). The request carries a legacy answer or structured
 // answers, never both; either is held to its question's form, and
 // structured answers to its options, before anything is recorded.
-func (s *Service) answerCommit(body []byte, key, runID string) (v2Commit, error) {
+func (s *Service) answerCommit(on *commitCatalog, body []byte, key, runID string) (v2Commit, error) {
 	var req struct {
 		ContractVersion string         `json:"contract_version"`
 		QuestionID      string         `json:"question_id"`
@@ -1100,6 +1118,7 @@ func (s *Service) answerCommit(body []byte, key, runID string) (v2Commit, error)
 	if err != nil {
 		return nil, err
 	}
+	on.read = c
 	return func(tx *ledger.WeftTx) (v2Outcome, error) {
 		// A question that is missing or another run's is RecordAnswer's to
 		// refuse; its form is checked only against this run's question.
@@ -1117,7 +1136,7 @@ func (s *Service) answerCommit(body []byte, key, runID string) (v2Commit, error)
 		if err != nil {
 			return v2Outcome{}, err
 		}
-		if err := s.dispatchCurrent(tx, c); err != nil {
+		if err := tx.Dispatch(s.dispatchConfig(on.now)); err != nil {
 			return v2Outcome{}, err
 		}
 		if entry, err = tx.Entry(entry.ID); err != nil {
@@ -1135,7 +1154,7 @@ func (s *Service) answerCommit(body []byte, key, runID string) (v2Commit, error)
 // retainedCommit queues cleanup (§6.8) or fresh work (§6.7) over a retained
 // run, against the worktree — and for fresh, the head — the confirmation
 // showed.
-func (s *Service) retainedCommit(body []byte, key, runID, command string) (v2Commit, error) {
+func (s *Service) retainedCommit(on *commitCatalog, body []byte, key, runID, command string) (v2Commit, error) {
 	type dismissRequest struct {
 		ContractVersion    string `json:"contract_version"`
 		Revision           int64  `json:"revision"`
@@ -1165,6 +1184,7 @@ func (s *Service) retainedCommit(body []byte, key, runID, command string) (v2Com
 	if err != nil {
 		return nil, err
 	}
+	on.read = c
 	return func(tx *ledger.WeftTx) (v2Outcome, error) {
 		var entry *ledger.WeftEntry
 		var err error
@@ -1176,7 +1196,7 @@ func (s *Service) retainedCommit(body []byte, key, runID, command string) (v2Com
 		if err != nil {
 			return v2Outcome{}, err
 		}
-		if err := s.dispatchCurrent(tx, c); err != nil {
+		if err := tx.Dispatch(s.dispatchConfig(on.now)); err != nil {
 			return v2Outcome{}, err
 		}
 		if entry, err = tx.Entry(entry.ID); err != nil {

@@ -188,7 +188,7 @@ func decodeArchive(body []byte) (*ledger.WeftArchive, error) {
 // nothing and answers what the first did. A legacy run that recorded no repo
 // is bound to its project's repository on this host.
 func (s *Service) handleArchiveImport(w http.ResponseWriter, r *http.Request) {
-	s.mutateV2Limit(w, r, maxArchiveBytes, func(body []byte, _ string) (v2Commit, error) {
+	s.mutateV2Limit(w, r, maxArchiveBytes, new(commitCatalog), func(body []byte, _ string) (v2Commit, error) {
 		doc, err := decodeArchive(body)
 		if err != nil {
 			return refusedBy(err), nil

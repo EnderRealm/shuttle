@@ -42,7 +42,8 @@ func (s *Service) handleRepositories(w http.ResponseWriter) {
 // handleContinue lifts a landing pause (§7.5); the entries it held dispatch
 // in the same transaction.
 func (s *Service) handleContinue(w http.ResponseWriter, r *http.Request, repositoryID string) {
-	s.mutateV2(w, r, func(body []byte, _ string) (v2Commit, error) {
+	var on commitCatalog
+	s.mutateV2Current(w, r, &on, func(body []byte, _ string) (v2Commit, error) {
 		var req revisionRequest
 		if err := decodeV2(body, &req, "revision"); err != nil {
 			return refusedBy(err), nil
@@ -54,11 +55,12 @@ func (s *Service) handleContinue(w http.ResponseWriter, r *http.Request, reposit
 		if err != nil {
 			return nil, err
 		}
+		on.read = c
 		return func(tx *ledger.WeftTx) (v2Outcome, error) {
 			if _, err := tx.ContinueRepository(repositoryID, req.Revision); err != nil {
 				return v2Outcome{}, err
 			}
-			if err := s.dispatchCurrent(tx, c); err != nil {
+			if err := tx.Dispatch(s.dispatchConfig(on.now)); err != nil {
 				return v2Outcome{}, err
 			}
 			repository, err := tx.Repository(repositoryID)

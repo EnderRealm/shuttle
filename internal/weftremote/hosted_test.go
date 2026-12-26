@@ -384,6 +384,97 @@ func TestHostedAdmissionConsistency(t *testing.T) {
 	refusedClaim(entries[0].(map[string]any)["entry_id"].(string))
 }
 
+// A launch whose commit waits on a tk server that has stopped answering holds
+// no ledger lock: another process writes the same file meanwhile, and the
+// launch fails with nothing admitted or run.
+func TestHostedStallLeavesLedgerWritable(t *testing.T) {
+	h := newQueueHost(t)
+	const stalled = "weft/stalled-0001"
+	h.ticket(stalled, ticket.StatusReady, 2)
+	server := host(t, h.central, h.tkConfig)
+	waiting, ended := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(ended) })
+	beforeCommit(server, func(http.ResponseWriter) bool {
+		close(waiting)
+		<-ended
+		return true
+	})
+	launched := make(chan response, 1)
+	go func() { launched <- h.launch(stalled, "stalled") }()
+	select {
+	case <-waiting:
+	case r := <-launched:
+		t.Fatalf("the launch asked the tk server once and answered %d %s", r.code, r.raw)
+	}
+
+	other, err := ledger.Open(filepath.Join(h.root, "runs.db"))
+	if err != nil {
+		t.Fatalf("another process opening the ledger during the stall: %v", err)
+	}
+	t.Cleanup(func() { other.Close() })
+	if err := other.Pause("nightly-summary"); err != nil {
+		t.Fatalf("another process writing the ledger during the stall: %v", err)
+	}
+	select {
+	case r := <-launched:
+		t.Fatalf("the launch answered %d %s before the write was made", r.code, r.raw)
+	default:
+	}
+
+	r := <-launched
+	r.refused(t, http.StatusInternalServerError, "malformed")
+	if n := h.entryCount(); n != 0 {
+		t.Errorf("the failed launch left %d entries", n)
+	}
+	if got := h.invocations(stalled); len(got) != 0 {
+		t.Errorf("the failed launch ran %v", got)
+	}
+}
+
+// Of two requests under one key that both read tk before either commits, the
+// second is the first's replay, though the tk server answers nothing once the
+// first has committed.
+func TestHostedTwinReplaysWithoutServer(t *testing.T) {
+	h := newQueueHost(t)
+	const twin = "weft/twin-0001"
+	h.ticket(twin, ticket.StatusReady, 2)
+	server := host(t, h.central, h.tkConfig)
+	var mu sync.Mutex
+	asked := 0
+	bothRead := make(chan struct{})
+	server.Intercept(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/api/status" {
+			return false
+		}
+		mu.Lock()
+		asked++
+		n := asked
+		mu.Unlock()
+		if n == 2 {
+			close(bothRead)
+		}
+		// The two reads made outside the lock, then the first commit's.
+		if n <= 3 {
+			<-bothRead
+			return false
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return true
+	})
+	results := make([]response, 2)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Go(func() { results[i] = h.launch(twin, "twin") })
+	}
+	wg.Wait()
+	for _, r := range results {
+		r.expect(t, http.StatusAccepted, "launch-response.json")
+	}
+	if results[0].raw != results[1].raw || results[0].replayed == results[1].replayed {
+		t.Fatalf("twins = %+v, want one answer and its replay", results)
+	}
+}
+
 // A trial on a hosted machine is picked, admitted, dispatched and settled from
 // its own store with no request to the tk server, whether or not entries of the
 // host catalog wait beside it: those keep their places, and the watch of tk

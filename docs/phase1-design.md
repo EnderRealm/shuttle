@@ -770,10 +770,11 @@ the same refusal. There is no fallback to a local store:
 - The weft service follows the server's event stream, so a change made anywhere is
   a catalog event when it happens. The stream carries no diff: each event, and each
   reconnect after a gap, rereads the graph. The five-second pass still runs.
-- An admission or a dispatch asks the server again inside its commit and is judged
-  on the graph as it is then. A live tk claim refuses a launch and invalidates a
-  waiting launch or frontier entry, hosted or not; an answer, resume or fresh
-  start is not held to it, since the run it continues may hold the claim.
+- An admission or a dispatch asks the server again just before its commit, with no
+  ledger transaction open, and is judged on the graph as it is then. A live tk
+  claim refuses a launch and invalidates a waiting launch or frontier entry,
+  hosted or not; an answer, resume or fresh start is not held to it, since the
+  run it continues may hold the claim.
 - A trial launch, the folder listing it is picked from, and every later command
   on the trial run, its reap and its cleanup read the project bindings from the
   config and the trial's own store, and send the server nothing. They dispatch
