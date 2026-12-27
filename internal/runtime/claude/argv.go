@@ -47,7 +47,7 @@ type Options struct {
 	MaxBudgetUSD   float64
 	Tools          []string
 	ReadRoots      []string // optional tool-visible roots; defaults to RunDir
-	ExtraReadRoots []string // optional absolute roots outside RunDir the read tools also reach, e.g. a groom run's app repository
+	ExtraReadRoots []string // optional absolute roots outside RunDir the read tools also reach, e.g. the repositories a groom run reads
 	TimeoutSeconds int
 	Credential     string // the API key for api_key, the OAuth token for subscription
 	Prompt         string // the rendered prompt.md text

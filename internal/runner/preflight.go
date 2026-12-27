@@ -43,10 +43,11 @@ type Preflight struct {
 	PATH            string
 	UnsafeNoSandbox bool
 	NoDeliver       bool
-	// Repository is the app repository a groom run reads, outside its run
-	// directory; "" for every other run.
-	Repository string
-	findKey    func(string) (string, error)
+	// Repositories are the checkouts a groom run reads, outside its run
+	// directory: the app's, and snag's where this host has one. Every other run
+	// has none.
+	Repositories []string
+	findKey      func(string) (string, error)
 }
 
 // Check performs no model call. The returned names include every check reached;
@@ -213,9 +214,7 @@ func (p Preflight) sandbox(def *agentdef.Definition, dir string) sandbox.Options
 	options := sandbox.Options{
 		SRTBin: p.Config.Paths.SRTBin, RunDir: dir, HomeDir: p.HomeDir,
 		PATH: p.PATH, AllowedDomains: def.Manifest.Sandbox.AllowedDomains,
-	}
-	if p.Repository != "" {
-		options.AllowRead = []string{p.Repository}
+		AllowRead: p.Repositories,
 	}
 	var denied []string
 	// The export's copy is every run's directory and the ledger again, so it

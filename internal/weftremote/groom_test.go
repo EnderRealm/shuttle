@@ -241,6 +241,9 @@ func TestGroomRewritesTicketAndLeavesItInBacklog(t *testing.T) {
 	if !strings.Contains(string(prompt), "The app's repository is "+h.repo+".") || !strings.Contains(string(prompt), "./inputs/picture.png") {
 		t.Fatalf("prompt.md does not name the repository and the picture")
 	}
+	if !strings.Contains(string(prompt), "Its code is not available to this run.") {
+		t.Fatalf("prompt.md does not say snag is not available on a host with no snag checkout")
+	}
 	settings, _ := os.ReadFile(filepath.Join(dir, "settings.json"))
 	profile, _ := os.ReadFile(filepath.Join(dir, "srt.json"))
 	if !strings.Contains(string(settings), "Read(/"+h.repo+"/**)") || !strings.Contains(string(profile), `"`+h.repo+`"`) {
@@ -268,6 +271,81 @@ func TestGroomRewritesTicketAndLeavesItInBacklog(t *testing.T) {
 		if !strings.Contains(line, reportID) || !strings.Contains(line, run.ID) {
 			t.Fatalf("groom log line %q does not name the report and the run", line)
 		}
+	}
+}
+
+// A groom reads the snag checkout tk's config names beside the project's
+// repository, once where the report is snag's own. A configured checkout that
+// is not there is logged by report and run, and the groom runs without it.
+func TestGroomReadsSnagCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		name, project string
+		checkout      bool
+		contract      string
+	}{
+		{"configured", "weft", true, "Its repository is %s. Read it the same way."},
+		{"missing", "weft", false, "Its code is not available to this run."},
+		{"snag's own report", "snag", true, "Its code is the repository above."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newGroomHost(t)
+			h.writeFixture(groomFixture)
+			h.projects("weft", "snag")
+			repo, snag := filepath.Join(h.root, "code", tc.project), filepath.Join(h.root, "code", "snag")
+			want := []string{repo}
+			contract := tc.contract
+			if tc.checkout {
+				if err := os.MkdirAll(snag, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if snag != repo {
+					want = append(want, snag)
+					contract = fmt.Sprintf(contract, snag)
+				}
+			}
+			expectAccepted(t, h.report(strings.Replace(reportNew, `"project": "weft"`, `"project": "`+tc.project+`"`, 1)), reportID)
+			if !h.service.fileStoredReports() {
+				t.Fatalf("the report was left to retry: %s", h.logs.String())
+			}
+			runID, err := h.pipeline.GroomReport(context.Background(), h.def, reportID, ledger.TriggerReport, h.claim)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			dir := h.groomRuns()[0].RunDir.String
+			prompt, _ := os.ReadFile(filepath.Join(dir, "prompt.md"))
+			if !strings.Contains(string(prompt), "The app's repository is "+repo+".") || !strings.Contains(string(prompt), contract) {
+				t.Fatalf("prompt.md does not name %s and say %q", repo, contract)
+			}
+			var settings struct {
+				Permissions struct{ Allow []string } `json:"permissions"`
+			}
+			data, _ := os.ReadFile(filepath.Join(dir, "settings.json"))
+			if err := json.Unmarshal(data, &settings); err != nil {
+				t.Fatal(err)
+			}
+			var profile struct {
+				Filesystem struct {
+					AllowRead []string `json:"allowRead"`
+				} `json:"filesystem"`
+			}
+			data, _ = os.ReadFile(filepath.Join(dir, "srt.json"))
+			if err := json.Unmarshal(data, &profile); err != nil {
+				t.Fatal(err)
+			}
+			if got := profile.Filesystem.AllowRead; !slices.Equal(got, append([]string{dir}, want...)) {
+				t.Fatalf("sandbox allowRead = %q, want the run directory and %q", got, want)
+			}
+			for _, path := range []string{repo, snag} {
+				if got := slices.Contains(settings.Permissions.Allow, "Read(/"+path+"/**)"); got != slices.Contains(want, path) {
+					t.Fatalf("allow rules = %q, want reads of %q", settings.Permissions.Allow, want)
+				}
+			}
+			logged := strings.Contains(h.logs.String(), "report "+reportID+" run "+runID+": snag's code is not available: ")
+			if logged == tc.checkout {
+				t.Fatalf("snag's checkout there = %v, logged as not available = %v: %s", tc.checkout, logged, h.logs.String())
+			}
+		})
 	}
 }
 

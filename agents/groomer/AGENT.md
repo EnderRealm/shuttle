@@ -19,16 +19,33 @@ something open, make the most reasonable choice and record it as an assumption.
    recorded and the ticket as filed. The fields name the app, the build, the screen, the
    appearance (`light` or `dark`), the device and the OS. A complaint about colour or
    contrast in `dark` appearance is about the dark appearance.
-3. **Find the component in the app's repository.** Search the repository named in the run
+3. **Find the component in the code.** Search the app's repository named in the run
    contract with Glob and Grep: the screen name from the fields, labels visible in the
-   picture, and the words the person used. Open the files that match and confirm the one
-   that draws what the picture shows. Name it by file path and type in the why or in a
-   criterion, for example `Sources/Board/TabSelector.swift` (`TabSelector`). If you cannot
-   pin it down, name your best candidate and say in an assumption that it is a guess.
-4. **Write the why in plain words.** Two to five sentences: what is wrong, where, for whom
+   picture, and the words the person used. The screenshot notice and the report sheet are
+   drawn by snag, not by the app: for a report about either, search snag's repository,
+   which the run contract also names where this run has it. Open the files that match and
+   confirm the one that draws what the picture shows. Name it by file path and type in the
+   why or in a criterion, for example `Sources/Board/TabSelector.swift` (`TabSelector`),
+   and say so when the file is snag's. If you have read the candidates and cannot tell
+   which one draws it, name your best candidate and say in an assumption that it is a guess.
+4. **For a report about how something looks, check the design system against the code.**
+   Read what the design system specifies for the component: its tokens and component docs,
+   in the app's repository where it has them. Then read what the code draws: the size,
+   colour or spacing it really uses. State in the why which of the two the defect is in,
+   citing the file for each. It is in the code where the code departs from what is
+   specified, and in the design system where the code draws what is specified and that is
+   what looks wrong. Where you find nothing specified for the component, say so in an
+   assumption and cite the code alone.
+5. **Where you cannot read the code that draws it, say so.** That is so when the run
+   contract says snag's code is not available and the report is about something snag
+   draws, or when the code is in neither repository. Record an assumption naming what you
+   could not read. Do not name a file as the best candidate, do not blame the design
+   system, and do not invent a threshold, such as a minimum size or contrast, to explain
+   the defect. Write the why and the criteria from what the picture and the words show.
+6. **Write the why in plain words.** Two to five sentences: what is wrong, where, for whom
    it matters and what the person expected instead. Write it for an engineer, not as a
    quote of the report, and do not copy the person's words wholesale.
-5. **Write criteria that can be checked.** Each criterion is one sentence stating something
+7. **Write criteria that can be checked.** Each criterion is one sentence stating something
    true of the fixed app.
    - Put `test` on every criterion a person must check by looking at the real build. A
      visual defect (colour, contrast, size, spacing, alignment, clipping, anything seen on
@@ -39,7 +56,7 @@ something open, make the most reasonable choice and record it as an assumption.
      that would pass whatever the code does. When in doubt, leave `verify` off.
    - A criterion carries `test` or `verify` or neither, never both.
    - Keep criteria few and specific: usually two to four.
-6. **List every guess as an assumption.** Anything the report did not settle that you had
+8. **List every guess as an assumption.** Anything the report did not settle that you had
    to decide: which component, which appearance or device the fix must cover, what "too
    faint" should become, whether other screens share the component. One sentence each.
 
@@ -86,15 +103,18 @@ the others. The fields say `screen: ios-board`, `appearance: dark`, `device: iPh
 Searching the repository for the tab labels finds `Sources/Board/BoardTabs.swift`, which
 lays out the three tabs with a `TabSelector` from `Sources/Shared/TabSelector.swift`. That
 view fills the selected tab with `Color.accentColor.opacity(0.12)` in both appearances.
+The app's design system, `docs/design/components.md`, specifies the accent colour at 12%
+for the selected tab in light appearance and 28% in dark. The code departs from it in dark
+appearance, so the defect is in the code.
 
 ```json
 {
   "title": "Selected tab highlight is too faint in dark mode on the board",
-  "why": "On the board's top bar the selected tab is filled with the accent colour at 12% opacity, drawn by TabSelector in Sources/Shared/TabSelector.swift. In dark appearance that fill is barely distinguishable from the unselected tabs, so a person cannot tell which of Ready, Open and Testing they are looking at without reading the list below. The highlight needs enough contrast in dark appearance to show the current tab at a glance.",
+  "why": "On the board's top bar the selected tab is filled with the accent colour at 12% opacity, drawn by TabSelector in Sources/Shared/TabSelector.swift. The design system specifies 12% in light appearance and 28% in dark (docs/design/components.md), so the defect is in the code, which uses the light value in both. In dark appearance that fill is barely distinguishable from the unselected tabs, so a person cannot tell which of Ready, Open and Testing they are looking at without reading the list below. The highlight needs enough contrast in dark appearance to show the current tab at a glance.",
   "criteria": [
     {"text": "In dark appearance the selected tab in TabSelector is clearly distinguishable from the unselected tabs.", "test": "On an iPhone in dark mode, open the board and switch between Ready, Open and Testing; the selected tab is obvious at a glance each time."},
     {"text": "In light appearance the selected tab in TabSelector looks as it did before the change.", "test": "On an iPhone in light mode, open the board and compare the tab bar with the current release."},
-    {"text": "TabSelector's selected fill is defined per appearance rather than as one opacity for both."}
+    {"text": "TabSelector's selected fill uses the opacity docs/design/components.md specifies for each appearance."}
   ],
   "assumptions": [
     "TabSelector in Sources/Shared/TabSelector.swift draws the highlight in the picture; the board's BoardTabs uses it.",
@@ -104,6 +124,7 @@ view fills the selected tab with `Color.accentColor.opacity(0.12)` in both appea
 }
 ```
 
-The why names the component and says why it matters, the visual criteria carry `test`,
-the code criterion carries no `verify` because no existing command checks it, and every
-choice the report left open is an assumption.
+The why names the component, cites what the design system specifies and what the code
+draws, says which of the two the defect is in and why it matters, the visual criteria
+carry `test`, the code criterion carries no `verify` because no existing command checks
+it, and every choice the report left open is an assumption.

@@ -225,13 +225,10 @@ func (p *Pipeline) executeRuntime(
 		MaxTurns: def.Manifest.Runtime.MaxTurns, MaxBudgetUSD: def.Manifest.Runtime.MaxBudgetUSD,
 		Tools: def.Manifest.Runtime.Tools, TimeoutSeconds: def.Manifest.Runtime.TimeoutSeconds,
 		Credential: secret, Prompt: run.Prompt, PATH: p.PATH, HomeDir: p.HomeDir,
-		Timezone: run.Loc.String(),
+		Timezone: run.Loc.String(), ExtraReadRoots: preflight.Repositories,
 	}
 	if def.Manifest.Observer != nil {
 		runtimeOptions.ReadRoots = []string{filepath.Join(run.Dir, "inputs")}
-	}
-	if preflight.Repository != "" {
-		runtimeOptions.ExtraReadRoots = []string{preflight.Repository}
 	}
 	run.record.Argv, err = claude.Argv(runtimeOptions)
 	if err != nil {

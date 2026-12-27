@@ -47,7 +47,7 @@ type Options struct {
 	PATH           string   // the baked PATH, for Check's own child
 	AllowedDomains []string // manifest sandbox.allowed_domains, appended to APIHost
 	DeniedRead     []string // additional harness-private paths outside RunDir
-	AllowRead      []string // absolute paths outside RunDir re-allowed beneath the denied ones, e.g. a groom run's app repository
+	AllowRead      []string // absolute paths outside RunDir re-allowed beneath the denied ones, e.g. the repositories a groom run reads
 }
 
 // ProfilePath is the generated profile, which Launcher's argv names (§7.2).
