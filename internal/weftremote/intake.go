@@ -753,23 +753,32 @@ func (s *Service) fileHostedReport(tickets *hostedTickets, stored *ledger.SnagRe
 // hosted picture, and is the failed ticket's id or why not. The action's id is
 // derived from the report's, and tk answers a recorded action before judging
 // the ticket, so a retry after the fail landed replaces the picture and fails
-// nothing twice. A ticket that does not exist, or that tk will not fail
-// because it is not in testing, has the report filed by file as a new problem
-// that says why.
+// nothing twice. A ticket that does not exist, that tk will not fail because
+// it is not in testing, or that has fewer test: criteria than a named check,
+// has the report filed by file as a new problem that says why.
 func (s *Service) failReport(tickets ticketStore, stored *ledger.SnagReport, report snagReport, file func(why string) (string, string)) (string, string) {
 	id := report.Fails.Ticket
 	snap, err := tickets.Snapshot()
 	if err != nil {
 		return "", "tk's store could not be read: " + err.Error()
 	}
-	if _, ok := snap.Get(id); !ok {
+	t, ok := snap.Get(id)
+	if !ok {
 		if !snap.Complete {
 			return "", "tk's store is not completely read, so " + id + " cannot be shown not to exist"
 		}
 		return file(fmt.Sprintf("Sent as a Fail of %s, which does not exist, so it is filed as a new problem.", id))
 	}
+	action := reportFailAction + stored.ID
+	// tk refuses a check past the ticket's criteria, with an error no caller
+	// can tell from a failed write. A fail that landed is tk's to answer again,
+	// whatever the criteria are now.
+	count, last := testCriteriaCount(t), slices.Max(report.Fails.Checks)
+	if _, failed := hasReceipt(t, action); !failed && t.Status == ticket.StatusTesting && last > count {
+		return file(fmt.Sprintf("Sent as a Fail of %s, which has %d test: criteria and no check %d, so it is filed as a new problem.", id, count, last))
+	}
 	err = tickets.applyAction(ticket.ActionRequest{
-		ID: id, ActionID: reportFailAction + stored.ID, Note: report.Words,
+		ID: id, ActionID: action, Note: report.Words,
 		Transition: ticket.TransitionFail, Checks: report.Fails.Checks,
 	})
 	if errors.Is(err, ticket.ErrTransitionNotPermitted) {

@@ -651,41 +651,58 @@ func TestFailingReportForTicketNotInTesting(t *testing.T) {
 			if tc.status != "" {
 				h.failable(tc.status)
 			}
-			expectAccepted(t, h.report(failReportBody(tc.ticket)), failID)
-			for range 2 {
-				if !h.service.fileStoredReports() {
-					t.Fatalf("the report was left to retry: %s", h.logs.String())
-				}
-			}
-			r := h.stored(failID)
-			var filed *ticket.Ticket
-			for _, tk := range h.tickets("weft") {
-				if tk.ID == r.Ticket {
-					filed = tk
-				}
-			}
-			if filed == nil || filed.ID == tc.ticket {
-				t.Fatalf("recorded ticket = %q, want a new one", r.Ticket)
-			}
-			if filed.Type != ticket.TypeBug || filed.Status != ticket.StatusBacklog || filed.Extra[reportField] != failID || !strings.Contains(filed.Body, failWords) {
-				t.Fatalf("filed %s is a %s in %s, want the report's bug in backlog", filed.ID, filed.Type, filed.Status)
-			}
-			if len(filed.Notes) != 1 || !strings.Contains(filed.Notes[0].Text, tc.ticket) || !strings.Contains(filed.Notes[0].Text, tc.why) {
-				t.Fatalf("notes = %+v, want one naming %s and that it is %s", filed.Notes, tc.ticket, tc.why)
-			}
-			if tc.status != "" {
-				named := h.ticket(tc.ticket)
-				if named.Status != tc.status || len(named.Notes) != 0 || len(named.Tests) != 0 {
-					t.Fatalf("%s = %s with %d notes and %d tests, want it as it was", named.ID, named.Status, len(named.Notes), len(named.Tests))
-				}
-				if a := ticket.Attachments(named); len(a) != 1 || a[0].ID != "old-image" {
-					t.Fatalf("%s attachments = %+v, want its own before", named.ID, a)
-				}
-			}
-			if launched := h.groomed(); !slices.Equal(launched, []string{failID}) {
-				t.Fatalf("grooms launched for %v, want the new problem's", launched)
-			}
+			h.newProblem(failReportBody(tc.ticket), tc.ticket, tc.status, tc.why)
 		})
+	}
+}
+
+// A Fail of a ticket in testing that names a check past its test: criteria is
+// filed as a new problem as one of a ticket not in testing is, in a local
+// store and on the tk server.
+func TestFailingReportWithCheckOutOfRange(t *testing.T) {
+	for _, hosted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hosted %v", hosted), func(t *testing.T) {
+			h := newIntakeHost(t)
+			t.Setenv("HOME", h.root)
+			h.failable(ticket.StatusTesting)
+			if hosted {
+				host(t, h.central, h.tkConfig)
+			}
+			body := strings.Replace(failReportBody(failTicket), `"checks": [2]`, `"checks": [2, 4]`, 1)
+			h.newProblem(body, failTicket, ticket.StatusTesting, "has 3 test: criteria and no check 4")
+		})
+	}
+}
+
+// newProblem sends body, a Fail of named, and expects it filed as a new
+// problem whose one note names that ticket and says why, once over two passes,
+// and groomed; named, where it exists in status, is left as it was.
+func (h *intakeHost) newProblem(body, named string, status ticket.Status, why string) {
+	h.t.Helper()
+	expectAccepted(h.t, h.report(body), failID)
+	h.pass(true)
+	h.pass(true)
+	filed := h.bug(failID)
+	if r := h.stored(failID); r.Ticket != filed.ID || filed.ID == named {
+		h.t.Fatalf("recorded ticket = %q, want the new %s", r.Ticket, filed.ID)
+	}
+	if filed.Type != ticket.TypeBug || filed.Status != ticket.StatusBacklog || filed.Extra[reportField] != failID || !strings.Contains(filed.Body, failWords) {
+		h.t.Fatalf("filed %s is a %s in %s, want the report's bug in backlog", filed.ID, filed.Type, filed.Status)
+	}
+	if len(filed.Notes) != 1 || !strings.Contains(filed.Notes[0].Text, named) || !strings.Contains(filed.Notes[0].Text, why) {
+		h.t.Fatalf("notes = %+v, want one naming %s and saying %q", filed.Notes, named, why)
+	}
+	if status != "" {
+		left := h.ticket(named)
+		if left.Status != status || len(left.Notes) != 0 || len(left.Tests) != 0 {
+			h.t.Fatalf("%s = %s with %d notes and %d tests, want it as it was", left.ID, left.Status, len(left.Notes), len(left.Tests))
+		}
+		if a := ticket.Attachments(left); len(a) != 1 || a[0].ID != "old-image" {
+			h.t.Fatalf("%s attachments = %+v, want its own before", left.ID, a)
+		}
+	}
+	if launched := h.groomed(); !slices.Equal(launched, []string{failID}) {
+		h.t.Fatalf("grooms launched for %v, want the new problem's", launched)
 	}
 }
 

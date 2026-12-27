@@ -710,6 +710,7 @@ func TestHostedOperatorMutations(t *testing.T) {
 	t.Run("report cut short", cutReportIsTakenUp)
 	t.Run("report keeps its book", cutReportKeepsItsBook)
 	t.Run("report fails its ticket once", cutFailFailsOnce)
+	t.Run("report fail landed", landedFailIsNotRefiled)
 	t.Run("report kept", unfilableReportIsKept)
 }
 

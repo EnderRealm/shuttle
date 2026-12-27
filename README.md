@@ -225,8 +225,9 @@ cannot be filed yet — its project not on this host, Folio unreachable — is k
 why, named once in the host log, and tried again every minute. A report that fails a
 ticket in testing is not filed as a bug: the ticket is failed through tk, back to
 `ready` with the words as the note and the named checks, and the picture replaces its
-`before`. A Fail of a ticket that does not exist or is not in testing is filed as a new
-problem, with a note on its ticket saying why.
+`before`. A Fail of a ticket that does not exist or is not in testing, or that names a
+check past the ticket's `test:` criteria, is filed as a new problem, with a note on its
+ticket saying why.
 
 With both `folio` and `report_intake` set, the daemon also pulls the reports web apps drop
 in Folio (snag's `docs/report-contract.md` §10.4). It binds a second intake on an

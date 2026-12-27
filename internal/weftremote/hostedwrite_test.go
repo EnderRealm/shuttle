@@ -714,6 +714,32 @@ func cutFailFailsOnce(t *testing.T) {
 	}
 }
 
+// A fail that landed is retried as that fail, not filed as a new problem,
+// though the ticket is in testing again and its criteria no longer reach the
+// check.
+func landedFailIsNotRefiled(t *testing.T) {
+	h := newIntakeHost(t)
+	t.Setenv("HOME", h.root)
+	h.failable(ticket.StatusTesting)
+	server := host(t, h.central, h.tkConfig)
+	expectAccepted(t, h.report(failReportBody(failTicket)), failID)
+	onPost(server, 1, func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(http.StatusBadGateway); return true })
+	h.pass(false)
+	server.Intercept(nil)
+	server.Call("ticket_edit", map[string]any{"id": failTicket, "status": "testing", "acceptance": "- A short answer fits.\n  test: open a card"})
+	if again := h.ticket(failTicket); again.Status != ticket.StatusTesting || testCriteriaCount(again) != 1 || len(again.Tests) != 1 {
+		t.Fatalf("%s = %+v, want it failed once and in testing with one check", failTicket, again)
+	}
+	h.pass(true)
+	got, r := h.ticket(failTicket), h.stored(failID)
+	if n := len(h.tickets("weft")); r.Ticket != failTicket || n != 1 || len(got.Tests) != 1 {
+		t.Errorf("stored = %+v with %d tickets and %d tests, want %s alone, failed once", r, n, len(got.Tests), failTicket)
+	}
+	if a := ticket.Attachments(got); len(a) != 1 || a[0].ID != r.ImageID {
+		t.Errorf("attachments = %+v, want the report's picture", a)
+	}
+}
+
 // A report the tk server cannot take is kept with why: one sent while the
 // server is away or its read is partial is filed once it answers whole, its
 // picture uploaded once, and one whose id the server would not store on a
