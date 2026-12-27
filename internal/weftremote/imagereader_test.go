@@ -401,7 +401,7 @@ func TestImageReaderTokenAbsentIsNotServed(t *testing.T) {
 	service, fixture := s.get("/v2/service")["service"].(map[string]any), discovery["service"].(map[string]any)
 	// The fixture's notebook and project_bind are a build's that served
 	// neither; TestServiceDiscoveryMirrorsDevelopmentalSlice holds this host's.
-	// books is not declared (§5.9).
+	// books is not declared (§5.9), and rework_notes is not in the fixture.
 	declared := map[string]any{}
 	for _, f := range fixture["capabilities"].([]any) {
 		declared[f.(map[string]any)["id"].(string)] = f
@@ -411,6 +411,7 @@ func TestImageReaderTokenAbsentIsNotServed(t *testing.T) {
 			service["capabilities"].([]any)[i] = declared[id.(string)]
 		}
 	}
+	service["capabilities"] = undeclared(service["capabilities"].([]any), reworkNotesCapability)
 	fixture["capabilities"] = undeclared(fixture["capabilities"].([]any), "books")
 	for _, key := range []string{"conformance", "capabilities"} {
 		if !reflect.DeepEqual(service[key], fixture[key]) {

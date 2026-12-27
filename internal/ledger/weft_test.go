@@ -653,7 +653,7 @@ func TestSchemaFifteenMigratesToSixteen(t *testing.T) {
 	}
 	run := claimVisible(t, s, "demo/migrated-0016")
 	stages := reportedStages(t, s, run.ID)
-	for _, stmt := range []string{`ALTER TABLE weft_stages DROP COLUMN verification`,
+	for _, stmt := range []string{`DROP TABLE snag_rework_rounds`, `ALTER TABLE weft_stages DROP COLUMN verification`,
 		`UPDATE schema_meta SET value='15' WHERE key='schema_version'`} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			t.Fatal(err)
@@ -665,7 +665,7 @@ func TestSchemaFifteenMigratesToSixteen(t *testing.T) {
 	}
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "16" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "17" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	got, err := s.GetWeftRun(run.ID)

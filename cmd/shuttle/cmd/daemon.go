@@ -59,7 +59,9 @@ When the weft service files a report, the daemon launches the report-triggered
 agent (agents/groomer) for it, one groom at a time and apart from the filing:
 the run rewrites the report's ticket and leaves it in backlog. A failed groom
 leaves the ticket as filed and is tried again every minute, at most three runs
-per report; shuttle groom <report-id> runs another by hand.
+per report; shuttle groom <report-id> runs another by hand. A report a person
+sends to rework with a note is groomed again on that note, with three runs of
+its own.
 
 With weft.folio and weft.report_intake both set, the weft service also pulls
 the reports web apps drop in Folio into the intake, through a loopback-only

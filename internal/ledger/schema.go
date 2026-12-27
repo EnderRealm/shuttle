@@ -28,7 +28,9 @@ package ledger
 // a groom wrote it.
 // schemaVersion 16: the verification a run's verify stage reported
 // (weft-service/v2 §8.4).
-const schemaVersion = 16
+// schemaVersion 17: the rounds of a report reworked with a reviewer's note
+// (weft-service/v2 §5.8).
+const schemaVersion = 17
 
 // schemaSQL is the schema-2 DDL: §6 plus weft-remote/v1. IF NOT EXISTS
 // throughout because migrate applies it to a fresh database and to a schema-2
@@ -429,6 +431,30 @@ ALTER TABLE snag_reports ADD COLUMN groomed_at TEXT;
 // recorded before weft reported it.
 const weftVerificationSQL = `
 ALTER TABLE weft_stages ADD COLUMN verification TEXT;
+`
+
+// snagReworkRoundsSQL is schema 17: snag_rework_rounds, each rework of a
+// report made with a reviewer's note, keyed by an opaque id the report's ticket
+// carries while the round is its last. prior is the round the ticket carried
+// before it, NULL for none, so the ticket decides which rounds stand: those its
+// own leads back to. A row it never took, or one an undo withdrew, is on no
+// such chain and is left as it is.
+//
+// made_at is when the rework was taken, reviewed_updated and
+// reviewed_groomed_at the ticket's updated and groomed-at it was made on, and
+// reviewed_proposal what the ticket then said, as JSON;
+// attempts counts the groomer runs launched for the round. answer_groomed_at
+// and answer_proposal are written ahead of the ticket and stand as the round's
+// answer once answer_updated, the ticket's updated after that write, is set. A
+// round a later one passed over keeps none, and is read as over from the later
+// one's reviewed columns.
+const snagReworkRoundsSQL = `
+CREATE TABLE snag_rework_rounds (
+  id TEXT PRIMARY KEY, report TEXT NOT NULL, prior TEXT, note TEXT NOT NULL, made_at TEXT NOT NULL,
+  reviewed_updated TEXT NOT NULL, reviewed_groomed_at TEXT, reviewed_proposal TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+  answer_updated TEXT, answer_groomed_at TEXT, answer_proposal TEXT
+);
+CREATE INDEX snag_rework_rounds_report ON snag_rework_rounds(report);
 `
 
 // weftAgentUIDBackfillKey is the schema_meta row the migration to schema 12

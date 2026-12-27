@@ -198,6 +198,23 @@ nothing checks this. **Update in this order:**
 The same order holds for a `make install` of this code. Do not roll a client back past that build
 afterwards, or the host back past step 2 while such a worker is installed.
 
+### Precondition for the first release that declares `rework_notes`
+
+The `rework_notes` capability (weft-service/v2 §5.8) is the next such value, from
+shuttle/carry-reviewer-instructions-3108. This host declares it on every build, `not_served` where no
+report-triggered agent is loaded, so a host without the groomer does not lift the condition. Clients
+from before weft/contract-reviewer-s-b0f1 refuse a discovery document carrying the id, and so the host.
+
+**Do not tag that release until every client in use, the desktop on both Macs and the iPhone app,
+runs a build from weft/contract-reviewer-s-b0f1 or later.** Such a build works against a host with or
+without the id, so the clients can be updated well ahead of the tag. The same holds for a
+`make install` of this code. Do not roll a client back past that build afterwards. weft's
+`docs/upgrade-runbook.md`, "Serving `rework_notes` (§5.8)", is the rollout.
+
+A host in tk's hosted mode also needs its tk server on a build with `clear_fields` on `ticket_edit`
+(ticket/create-groom-ticket-04c0): a groom that answers a note and assumes nothing clears the last
+groom's assumptions with it.
+
 ## Releases are the deploy channel
 
 A tagged release is the deploy unit: an unreleased commit on `main` reaches a host only in a

@@ -528,10 +528,7 @@ func (s *Service) fileStoredReports() bool {
 			continue
 		}
 		s.log.Printf("snag report host=%s: report %s filed in project %s", s.hostID, stored.ID, report.Fields.Project)
-		select {
-		case s.groomWake <- struct{}{}:
-		default:
-		}
+		s.wakeGroomer()
 	}
 	return done
 }

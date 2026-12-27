@@ -70,7 +70,8 @@ type ticketWrite func(guard editGuard, tickets ticketStore, c *catalog, id strin
 // report the ticket came from is read here, outside the ledger transaction; no
 // write changes which report that is. A local write runs inside the
 // transaction that records its answer. One on the tk server is on's to make
-// before that transaction opens, which records what it came to.
+// before that transaction opens, which records what it came to, as is a local
+// one where on.ahead says the write commits to the ledger itself.
 func (s *Service) writeTicket(on *commitCatalog, project, slug string, write ticketWrite) (v2Commit, error) {
 	id := project + "/" + slug
 	c, err := s.clientCatalog()
@@ -84,12 +85,12 @@ func (s *Service) writeTicket(on *commitCatalog, project, slug string, write tic
 	if c.reports, err = s.reportRecords([]*ticket.Ticket{t}); err != nil {
 		return nil, err
 	}
-	if c.tk.Hosted() {
+	if c.tk.Hosted() || on.ahead {
 		var wrote bool
 		var refusal *ledger.WeftRefusal
 		on.write = func() error {
 			var err error
-			c, wrote, err = s.writeHosted(c, id, write)
+			c, wrote, err = s.writeAhead(c, id, write)
 			if errors.As(err, &refusal) {
 				return nil
 			}
@@ -118,13 +119,25 @@ func (s *Service) writeTicket(on *commitCatalog, project, slug string, write tic
 	}, nil
 }
 
-// writeHosted makes a ticket write on the tk server c was read from, and is
-// the catalog as the server reads after it. The caller holds stateMu, so no
-// dispatch lands between the guard and the write, and has no ledger
-// transaction open, which would hold the ledger's write lock for as long as
-// the server takes to answer. The write is judged on a read made here: the
-// request's own was made before the lock was waited for.
-func (s *Service) writeHosted(c *catalog, id string, write ticketWrite) (*catalog, bool, error) {
+// writeAhead makes a ticket write where c was read from, and is the catalog as
+// tk reads after it. The caller holds stateMu, so no dispatch lands between the
+// guard and the write, and has no ledger transaction open: it would hold the
+// ledger's write lock for as long as a tk server takes to answer, and the write
+// may commit to the ledger itself. A hosted write is judged on a read made
+// here, since the request's own was made before the lock was waited for.
+func (s *Service) writeAhead(c *catalog, id string, write ticketWrite) (*catalog, bool, error) {
+	if !c.tk.Hosted() {
+		wrote, err := write(s.editGuard, localTickets{c.store}, c, id)
+		if err != nil || !wrote {
+			return c, false, err
+		}
+		after, err := s.clientCatalog()
+		if err != nil {
+			return c, true, err
+		}
+		after.reports = c.reports
+		return after, true, nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), lockedReadTimeout)
 	defer cancel()
 	now, err := s.hostedCatalog(ctx, c.tk)

@@ -619,7 +619,9 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 	// configured, and says that (§5.6), report_token with no intake configured
 	// (§5.8), and notebook with no notebook held (§5.7). books is not declared
 	// until shuttle/project-books-one-79ba, which a client reads as not served
-	// (§5.9). The rest is the slice as the fixture declares it.
+	// (§5.9). rework_notes, which the fixture leaves out, is not served with no
+	// groomer, and says that (§5.8). The rest is the slice as the fixture
+	// declares it.
 	fixtureReasons := map[string]any{}
 	for _, c := range slice["capabilities"].([]any) {
 		fixtureReasons[c.(map[string]any)["id"].(string)] = c.(map[string]any)["reason"]
@@ -654,6 +656,11 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 			c["reason"] = fixtureReasons[reportTokenCapability]
 		}
 	}
+	listed := got["capabilities"].([]any)
+	if last := listed[len(listed)-1]; !reflect.DeepEqual(last, map[string]any{"id": reworkNotesCapability, "state": "not_served", "reason": reworkNotesUnserved}) {
+		t.Errorf("rework_notes with no groomer = %v, want it last and not served", last)
+	}
+	got["capabilities"] = undeclared(listed, reworkNotesCapability)
 	slice["capabilities"] = undeclared(slice["capabilities"].([]any), "books")
 	for _, key := range []string{"service_versions", "worker_versions", "conformance", "capabilities", "limits"} {
 		if !reflect.DeepEqual(got[key], slice[key]) {

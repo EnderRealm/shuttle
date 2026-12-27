@@ -43,20 +43,21 @@ var reportDecisions = map[string]string{
 }
 
 // The extra fields a report's ticket carries beside reportField: where the
-// report stands and when it got there, the decision made on it, and the move
-// a person can undo. Every move is a write of these, so it moves the ticket's
-// updated (§5.8).
+// report stands and when it got there, the decision made on it, its last round
+// with a reviewer's note, and the move a person can undo. Every move is a
+// write of these, so it moves the ticket's updated (§5.8).
 const (
 	reportGroomedAtField = runner.ReportGroomedAtField
 	reportReworkAtField  = "report-rework-at"
 	reportDecidedField   = "report-decided"
 	reportDecidedAtField = "report-decided-at"
-	reportUndoField      = "report-undo"
+	reportRoundField     = runner.ReportReworkRoundField
+	reportUndoField      = runner.ReportUndoField
 	reportStateRework    = "rework"
 )
 
 // reportMoved are the fields a move writes, and an undo puts back.
-var reportMoved = []string{reportStateField, reportGroomedAtField, reportReworkAtField, reportDecidedField, reportDecidedAtField}
+var reportMoved = []string{reportStateField, reportGroomedAtField, reportReworkAtField, reportDecidedField, reportDecidedAtField, reportRoundField}
 
 // reportRecord is what a ticket row reads of a stored report: the person's
 // words, the fields the sender recorded and when it was sent.
@@ -86,6 +87,7 @@ type ticketReportRequest struct {
 	ContractVersion string          `json:"contract_version"`
 	Action          string          `json:"action"`
 	Book            json.RawMessage `json:"book"`
+	Note            json.RawMessage `json:"note"`
 	ReadUpdated     *time.Time      `json:"read_updated"`
 }
 
@@ -177,9 +179,12 @@ func (c *catalog) reportMoves(t *ticket.Ticket) (groomedAt, reworkAt, decided, b
 // (§5.8), or on the finding an observer opened it as (§5.9), written through
 // pkg/ticket: the report's fields and, where the move changes them, the
 // ticket's status and parent, and nothing else. Its refusals come in the
-// contract's order, and each writes nothing.
+// contract's order, and each writes nothing. A rework with a note is a round:
+// it is stored ahead of the ticket's write, which is then made outside the
+// ledger transaction in either store, and the groomer runs on it.
 func (s *Service) handleTicketReport(w http.ResponseWriter, r *http.Request, project, slug string) {
 	var on commitCatalog
+	var round string
 	s.mutateV2Current(w, r, &on, func(body []byte, _ string) (v2Commit, error) {
 		var req ticketReportRequest
 		if err := decodeV2(body, &req, "action", "read_updated"); err != nil {
@@ -203,71 +208,119 @@ func (s *Service) handleTicketReport(w http.ResponseWriter, r *http.Request, pro
 				return refused("malformed", "a file's book is not <project>/<slug> or null"), nil
 			}
 		}
+		note, refusal := reworkNote(req.Action, req.Note)
+		if refusal != "" {
+			return refused("malformed", "%s", refusal), nil
+		}
 		if req.ReadUpdated == nil {
 			return refused("malformed", "read_updated is null"), nil
 		}
-		return s.writeTicket(&on, project, slug, func(guard editGuard, tickets ticketStore, c *catalog, id string) (bool, error) {
-			return true, s.moveReport(guard, tickets, c, id, *req.ReadUpdated, req.Action, book)
+		if note != "" && !s.served(reworkNotesCapability) {
+			message, _ := s.notServedMessage(s.capabilities(), reworkNotesCapability)
+			return refused("capability_not_served", "%s; nothing written", message), nil
+		}
+		on.ahead = note != ""
+		commit, err := s.writeTicket(&on, project, slug, func(guard editGuard, tickets ticketStore, c *catalog, id string) (bool, error) {
+			var err error
+			round, err = s.moveReport(guard, tickets, c, id, *req.ReadUpdated, reportMove{req.Action, book, note})
+			return true, err
 		})
+		if err != nil || note == "" {
+			return commit, err
+		}
+		return func(tx *ledger.WeftTx) (v2Outcome, error) {
+			outcome, err := commit(tx)
+			if err != nil {
+				return outcome, err
+			}
+			moved := outcome.fields["ticket"].(map[string]any)
+			return outcome, tx.RecordReworkMade(round, moved["updated"].(string))
+		}, nil
 	})
+	// Whatever the request was answered: a write whose answer was lost may be on
+	// the ticket.
+	if round != "" {
+		s.wakeGroomer()
+	}
 }
+
+// reportMove is a move as its request names it: book is a file's epic and note
+// a rework's, each "" for none.
+type reportMove struct{ action, book, note string }
 
 // moveReport guards the ticket under the state lock, so no dispatch lands
 // between the guard and the write, holds it as tk reads it now to what the
 // client read, then makes the move and writes the ticket through
-// pkg/ticket's edit path. book is a file's epic, "" for none.
-func (s *Service) moveReport(guard editGuard, tickets ticketStore, c *catalog, id string, read time.Time, move, book string) error {
+// pkg/ticket's edit path. It is the id of the round a noted rework stored,
+// whether or not its ticket was then written.
+func (s *Service) moveReport(guard editGuard, tickets ticketStore, c *catalog, id string, read time.Time, move reportMove) (string, error) {
 	t, err := tickets.Get(id)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, opened := observerFinding(t); c.reports[t.Extra[reportField]] == nil && !opened {
-		return &ledger.WeftRefusal{Code: "not_a_report", Message: fmt.Sprintf(
+	_, opened := observerFinding(t)
+	switch reported := c.reports[t.Extra[reportField]] != nil; {
+	case !reported && opened && move.note != "":
+		return "", &ledger.WeftRefusal{Code: "not_a_report", Message: fmt.Sprintf(
+			"%s is a finding, which no groomer wrote: a rework of it carries no note", id)}
+	case !reported && !opened:
+		return "", &ledger.WeftRefusal{Code: "not_a_report", Message: fmt.Sprintf(
 			"%s did not come from a report: edit its status instead", id)}
 	}
 	if t.Extra == nil {
 		t.Extra = map[string]string{}
 	}
 	if err := guard(id, reportVerb); err != nil {
-		return err
+		return "", err
 	}
 	// The instant the host serves is to the millisecond.
 	if !read.Equal(t.Updated.Truncate(time.Millisecond)) {
-		return &ledger.WeftRefusal{Code: "revision_conflict", Message: fmt.Sprintf(
+		return "", &ledger.WeftRefusal{Code: "revision_conflict", Message: fmt.Sprintf(
 			"%s was updated at %s and the move read it at %s: read it again and decide again",
 			id, formatTime(t.Updated), formatTime(read))}
 	}
-	if book != "" {
-		if epic, ok := c.snap.Get(book); !ok || bookIssue(epic) != "" {
-			return &ledger.WeftRefusal{Code: "book_not_found", Message: fmt.Sprintf(
-				"no open book has the epic %s: file the report into an open book or into none", book)}
+	if move.book != "" {
+		if epic, ok := c.snap.Get(move.book); !ok || bookIssue(epic) != "" {
+			return "", &ledger.WeftRefusal{Code: "book_not_found", Message: fmt.Sprintf(
+				"no open book has the epic %s: file the report into an open book or into none", move.book)}
+		}
+	}
+	round := &ledger.ReworkRound{}
+	if move.note != "" {
+		if round, err = newReworkRound(t, move.note); err != nil {
+			return "", err
 		}
 	}
 	found := t.Status
-	if move == reportMoveUndo {
+	if move.action == reportMoveUndo {
 		err = undoReportMove(t)
 	} else {
-		err = makeReportMove(t, move, book)
+		err = makeReportMove(t, move.action, move.book, round.ID)
 	}
 	if err != nil {
-		return err
+		return "", err
+	}
+	if move.note != "" {
+		if err := s.store.PutReworkRound(round); err != nil {
+			return "", err
+		}
 	}
 	if _, err := tickets.saveEdit(t, t.Status != found); err != nil {
 		// The file moved between the read above and the write, which wrote
 		// nothing.
 		if errors.Is(err, ticket.ErrConflict) {
-			return &ledger.WeftRefusal{Code: "revision_conflict", Message: fmt.Sprintf(
+			return "", &ledger.WeftRefusal{Code: "revision_conflict", Message: fmt.Sprintf(
 				"%s changed in tk while the move was being written: read it again and decide again", id)}
 		}
-		return fmt.Errorf("move the report on %s: %w", id, err)
+		return round.ID, fmt.Errorf("move the report on %s: %w", id, err)
 	}
-	return nil
+	return round.ID, nil
 }
 
 // makeReportMove is a move but undo on t, refused where the report or the
 // ticket's status does not admit it, and recorded as the move to undo. book is
-// a file's epic, "" for none.
-func makeReportMove(t *ticket.Ticket, move, book string) error {
+// a file's epic and round a noted rework's, each "" for none.
+func makeReportMove(t *ticket.Ticket, move, book, round string) error {
 	// A finding carries no state until a move writes one: it is groomed from
 	// its opening (§5.9).
 	id, state := t.ID, cmp.Or(t.Extra[reportStateField], reportStateGroomed)
@@ -301,6 +354,11 @@ func makeReportMove(t *ticket.Ticket, move, book string) error {
 			t.Status = ticket.StatusClosed
 		}
 	case reportMoveRework:
+		if round != "" {
+			t.Extra[reportStateField], t.Extra[reportRoundField] = reportStateGrooming, round
+			delete(t.Extra, reportGroomedAtField)
+			break
+		}
 		t.Extra[reportStateField], t.Extra[reportReworkAtField] = reportStateRework, now
 	case reportMoveReturn:
 		t.Extra[reportStateField], t.Extra[reportGroomedAtField] = reportStateGroomed, now
@@ -325,6 +383,10 @@ func makeReportMove(t *ticket.Ticket, move, book string) error {
 func undoReportMove(t *ticket.Ticket) error {
 	var undo reportUndo
 	raw := t.Extra[reportUndoField]
+	if raw == "" && t.Extra[reportStateField] == reportStateGrooming && t.Extra[reportRoundField] != "" {
+		return &ledger.WeftRefusal{Code: "no_move_to_undo", Message: fmt.Sprintf(
+			"the report on %s holds no move to undo: its groomer has started", t.ID)}
+	}
 	if raw == "" || json.Unmarshal([]byte(raw), &undo) != nil || !maps.Equal(undo.After, reportFields(t)) ||
 		undo.ParentLeft != nil && *undo.ParentLeft != reportParent(t) {
 		return &ledger.WeftRefusal{Code: "no_move_to_undo", Message: fmt.Sprintf(

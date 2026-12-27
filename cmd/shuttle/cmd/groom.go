@@ -15,20 +15,22 @@ var groomCmd = &cobra.Command{
 	Use:   "groom <report-id>",
 	Short: "Groom a filed report's ticket by hand",
 	Long: `Launch the report-triggered agent (agents/groomer) for a filed report, as the
-daemon does once the report is filed, and wait for its terminal ledger state.
+daemon does once the report is filed or sent back to rework with a reviewer's
+note, and wait for its terminal ledger state. A report sent back is groomed on
+its last note.
 
 The run is claimed through the same gate as shuttle run (overlap, pause, daily
 limits), sandboxed, budgeted and ledgered like any other, with trigger_kind =
-manual. It counts as one of the report's groom attempts but runs whatever the
-count, so a report the daemon stopped retrying after three failed grooms is
-groomed again here. A report not yet filed, or already groomed, is refused
-before anything is claimed; one whose ticket a groom already wrote is recorded
-from the ticket without a run.
+manual. It counts as one of the report's groom attempts, or of the note's, but
+runs whatever the count, so a report the daemon stopped retrying after three
+failed grooms is groomed again here. A report not yet filed, or already groomed,
+is refused before anything is claimed; one whose ticket a groom already wrote is
+recorded from the ticket without a run.
 
 A groom writes the ticket's title, description (the why), acceptance criteria
 and design (the assumptions), and report-state: groomed, only while the ticket
-is still the report's in report-state: grooming. A failed groom leaves the
-ticket as filed.`,
+is still the report's in report-state: grooming. A failed groom leaves those
+as they were.`,
 	Args: cobra.ExactArgs(1),
 	// The errors name the report and the run; cobra printing them a second
 	// time, with usage, would bury them.

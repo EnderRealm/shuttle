@@ -261,7 +261,20 @@ run in `shuttle status`; one that fails after writing it is recorded from the ti
 the next pass. A failed groom is tried again every minute, up to three runs per report,
 and then named once in the host log. `shuttle groom <report-id>` runs another by hand
 whatever the count. Each groom's launch and outcome are logged by report and run id, never
-the words or the picture.
+the words, a reviewer's note or the picture.
+
+A person who sends a groomed report to rework with a note has the groomer answer it
+(weft-service/v2 §5.8). The note is a round of the report: the ledger keeps it with the
+ticket's title, description and criteria as they were reviewed, the ticket goes back to
+`report-state: grooming` with the round's id in `report-rework-round`, and the daemon runs the
+groomer on the note, that revision and the person's original words. The groomer's start is
+written on the ticket before the model is launched, and spends the undo: until then an undo
+puts the report back as it was and withdraws the round. A round has three runs of its own
+and `shuttle groom <report-id>` runs another. `GET
+/v2/tickets/<project>/<slug>/rework-rounds` serves every round, oldest first: the note, the
+revision it was made on and the one that answered it. A rework without a note runs nothing
+and stays in `rework` until it is returned. The note and the revisions are in no other
+response, no event, no log and no ticket field.
 
 Every ticket weft reads carries the report it came from (weft-service/v2 §5.8): its id
 and state from the ticket, the person's words, the recorded fields and `sent_at` from the

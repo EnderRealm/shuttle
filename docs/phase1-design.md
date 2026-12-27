@@ -185,6 +185,34 @@ the filer retries it every minute up to three runs per report
 whatever the count. A ticket a groom wrote before its run failed is recorded from the
 ticket on the next pass, without a run.
 
+A report sent to rework with a reviewer's note (weft-service/v2 §5.8) is groomed again,
+as a round of the report. The round is a row of `snag_rework_rounds`: the note, the
+ticket's `updated` and title, description and acceptance as reviewed, the round's own
+`attempts`, and its answer. It is committed before the ticket is written, and the ticket
+decides whether it counts: `report-rework-round` holds the id of the report's last round,
+each round names the one before it, and only the rounds on that chain are listed or
+groomed. A row whose ticket write failed, or one an undo withdrew, is on no chain, so the
+next round takes its number. The row and the ticket are separate commits in either store,
+so a noted rework's ticket write is made ahead of the ledger transaction that records its
+response.
+
+Such a run also gets `inputs/review.json` (`note` and the `reviewed` revision), and its
+run contract says what the note is: feedback on the ticket's content that the run must
+answer, and that widens nothing the run may read, run or write. Once everything else is
+ready and before the model is launched, the harness clears `report-undo` on the ticket.
+That write is the groomer's start: it moves `updated` and spends the undo, so an undo and
+a start are never both written. It waits a second first, since tk dates a write to the
+second. A run the gate skips has not started, and leaves the undo. A run whose rework was
+undone between its claim and its start fails there, and nothing is retried.
+
+The answer is drafted in the ledger, then written on the ticket, then recorded with the
+ticket's `updated`. A run that fails after the ticket write is matched to its round by the
+drafted `report-groomed-at` and recorded without a run. A groom that assumes nothing
+clears the design the last groom left. A round whose report a person marked groomed in tk
+without an answer reads as over once the ticket carries a later one, with no proposal and
+the reason. That is derived on each read from the later round, so a note the ticket refuses
+changes nothing an earlier round or the report reads as.
+
 Recipients are not in the manifest. The manifest says "this agent may send one
 email"; `config.json` says to whom. A prompt cannot change where mail goes.
 
@@ -827,7 +855,8 @@ the same refusal. There is no fallback to a local store:
   source.
 - The server must run a tk that takes timestamps and JSON as extra-field values
   (ticket/accept-timestamps-json-899c), which reopen decisions, report moves and
-  grooms write.
+  grooms write, and `clear_fields` on `ticket_edit` (ticket/create-groom-ticket-04c0),
+  which a groom that answers a reviewer's note sends when it assumes nothing.
 
 `~/.ticket/state` stays on the machine: `tk-journal` and the mutation log below
 hold what this machine wrote itself. A write made through the tk server is in the

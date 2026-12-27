@@ -32,8 +32,9 @@ type capability struct {
 // docs/service-v2/service-developmental.json began it (§2.4). output, landing,
 // cleanup and trial_launch are gated by the worker probe instead
 // (workerGate), image_reader by the host's configuration and Keychain,
-// report_token by the host's report intake and Keychain, and notebook by
-// whether the host holds an observer's notebook; archive import, terminals,
+// report_token by the host's report intake and Keychain, notebook by whether
+// the host holds an observer's notebook, and rework_notes by whether it has a
+// groomer; archive import, terminals,
 // the folder picker, ticket edits, queue dismissal, ticket tests, report moves
 // and binding a project are the host's alone and served.
 var developmentalCapabilities = []capability{
@@ -60,6 +61,7 @@ var developmentalCapabilities = []capability{
 	{ID: notebookCapability},
 	{ID: reportTokenCapability},
 	{ID: projectBindCapability},
+	{ID: reworkNotesCapability},
 }
 
 // notServedRoutes maps each route of a not-served capability (§3, §4.3) to
@@ -79,6 +81,7 @@ var notServedRoutes = []struct {
 	{http.MethodPost, regexp.MustCompile(`^/v2/queue/([^/]+/dismiss|dismiss-settled)$`), "queue_dismiss"},
 	{http.MethodPost, ticketTest, "ticket_test"},
 	{http.MethodPost, ticketReport, reportMovesCapability},
+	{http.MethodGet, ticketRounds, reworkNotesCapability},
 	{http.MethodGet, regexp.MustCompile(`^/v2/image-reader$`), imageReaderCapability},
 	{http.MethodGet, regexp.MustCompile(`^/v2/report-token$`), reportTokenCapability},
 	{http.MethodGet, regexp.MustCompile(`^/v2/observers(/[^/]+/[^/]+/entries(/[^/]+)?)?$`), notebookCapability},
@@ -124,6 +127,10 @@ func (s *Service) capabilities() []capability {
 		case reportTokenCapability:
 			if s.cfg.Weft.ReportIntake == (config.ReportIntake{}) {
 				listed[i].Reason = reportIntakeUnconfigured
+			}
+		case reworkNotesCapability:
+			if s.groomer == nil {
+				listed[i].Reason = reworkNotesUnserved
 			}
 		}
 	}
@@ -199,6 +206,9 @@ func (s *Service) serveV2(w http.ResponseWriter, r *http.Request, path string) {
 	case r.Method == http.MethodPost && ticketReopen.MatchString(path):
 		m := ticketReopen.FindStringSubmatch(path)
 		s.handleTicketReopen(w, r, m[1], m[2])
+	case r.Method == http.MethodGet && ticketRounds.MatchString(path):
+		m := ticketRounds.FindStringSubmatch(path)
+		s.handleReworkRounds(w, m[1], m[2])
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/v2/tickets/"):
 		s.handleCatalogTicket(w, strings.TrimPrefix(path, "/v2/tickets/"))
 	case r.Method == http.MethodGet && path == "/v2/books":
@@ -328,12 +338,12 @@ func (s *Service) notServedMessage(listed []capability, id string) (string, bool
 }
 
 // conformance is complete only when every desktop capability — all but
-// the extensions, trial_launch, image_reader, notebook and report_token — is
-// served (§2.3).
+// the extensions, trial_launch, image_reader, notebook, report_token and
+// rework_notes — is served (§2.3).
 func conformance(capabilities []capability) string {
 	for _, c := range capabilities {
 		if c.ID != "trial_launch" && c.ID != imageReaderCapability && c.ID != notebookCapability &&
-			c.ID != reportTokenCapability && c.Reason != "" {
+			c.ID != reportTokenCapability && c.ID != reworkNotesCapability && c.Reason != "" {
 			return "developmental"
 		}
 	}

@@ -82,10 +82,12 @@ func refusalStatus(code string) int {
 // commit that uses now; while it is nil tk is not asked again. A ticket write
 // on the tk server sets write instead, which reads the server, writes it and
 // reads it back at the same point, for the commit to record. So does a notebook
-// write, whose release may be one.
+// write, whose release may be one, and, with ahead set, a ticket write on the
+// local store.
 type commitCatalog struct {
 	read, now *catalog
 	write     func() error
+	ahead     bool
 }
 
 // mutateV2 is every v2 POST and PUT (§4.2, §6.3): a replay returns the
