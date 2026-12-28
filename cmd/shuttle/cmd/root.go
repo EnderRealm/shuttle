@@ -17,7 +17,7 @@ Usage: shuttle <command> [args]
 
 Implemented: 'version', 'agents', 'daemon', 'status', 'runs', 'show', 'ack',
 'preflight', 'pause', 'resume', 'install', 'uninstall', 'deliver', 'reconcile',
-'updater', 'weft', 'observer', 'state', 'run' and 'groom'.
+'updater', 'weft', 'worker-check', 'observer', 'state', 'run' and 'groom'.
 Manual and daemon claims execute the same retained, sandboxed pipeline; --dry-run
 stops after inputs and prompt. The rest is the phase 1 surface (docs/phase1-design.md §12) that the
 remaining phase 1 tickets fill in.
@@ -58,6 +58,10 @@ Hosted weft:
                                  the project from /v2/projects
   weft unbind <project>        Remove a binding the same way; the checkout
                                  stays on disk
+  worker-check <worker-bin> <fixtures>...
+                               Whether this Shuttle can read a weft-worker
+                                 build: its version document and its event
+                                 fixtures (docs/releasing.md)
 
 Lifecycle:
   install [daemon|updater]     Create the state root and the reports repo;
@@ -116,7 +120,8 @@ func reportError(w io.Writer, err error) {
 }
 
 // exitError ends the process with code rather than 1: the observer commands
-// surface each refusal class under its own exit (docs/observer-contract.md §8).
+// surface each refusal class under its own exit (docs/observer-contract.md §8),
+// and worker-check a worker this Shuttle cannot read.
 type exitError struct {
 	code int
 	error

@@ -1055,6 +1055,7 @@ shuttle pause <agent> | resume <agent>
 shuttle prune --older 30d
 shuttle install daemon | uninstall  launchd (§13)
 shuttle state export                copy the run state to export.destination (§4.2)
+shuttle worker-check <worker-bin> <fixtures>...  whether this shuttle reads a weft-worker build (docs/releasing.md)
 shuttle version
 ```
 

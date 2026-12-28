@@ -77,6 +77,47 @@ tag.
   refused state. A new value ships in a desktop release first, and only then in a host release
   (weft/decode-acceptance-criteria-1c0c was that ordering fix).
 
+### Checking a `weft-worker` build against a shuttle
+
+`min_worker_version` covers a release that needs a newer worker. The other order, a worker that
+ships before the shuttle that reads it, is what `shuttle worker-check` answers, before the worker
+goes live:
+
+```sh
+shuttle worker-check <worker-bin> ~/code/weft/docs/service-v2
+```
+
+The answer is for the shuttle that runs it, so ask the one installed on the host that will run the
+worker, not a build of this checkout. Take the fixtures from the commit the worker was built from.
+weft's release builder is the intended caller. The command needs no running daemon, starts no run
+and writes nothing.
+
+Each argument after the worker is a file of events, one per line (or a `.json` holding one event),
+or a directory, of which every `worker-*.ndjson` at the top level is read. weft's single-event
+`.json` fixtures, `worker-parked.json` among them, are read only when named. `worker-commands.ndjson`
+is what the host writes, not the worker, and is skipped.
+
+| Exit | Meaning |
+|---|---|
+| 0 | This shuttle reads the worker and every event. |
+| 3 | It does not: one line for each refusal, an event's as `<fixture>:<line>: event "<name>": <reason>`. |
+| 1 | The check could not run: the worker is missing, does not start or is killed, or a fixture is missing or holds no events. A shuttle too old to have the command exits 1 too. |
+
+Where some of it could not be checked and the rest was refused, the exit is 3.
+
+It covers, with the daemon's own code:
+
+- the version document: its form, and every contract and capability it names;
+- each fixture event's name, keys, types and envelope, and the values it is held to on its own, such
+  as a stage's state or a verification's outcome.
+
+It does not cover:
+
+- an event change no fixture shows, which still gets through;
+- the order of events;
+- whether events agree with the run that was launched, the ledger or the probe, which only a live
+  segment has.
+
 ### Precondition for the first release that writes the `host` event
 
 The `host` event (weft-service/v2 §10) is the first such value. Strict decoders refuse an event

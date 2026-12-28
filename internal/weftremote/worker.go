@@ -52,6 +52,9 @@ type workerInfo struct {
 	Contracts    []string
 	Capabilities []string
 	Failure      string
+	// unanswered is whether Failure is of a probe the worker never answered: it
+	// did not start, or was killed. It says nothing of what the worker speaks.
+	unanswered bool
 }
 
 // workerStamp identifies one worker_bin: a change in any part re-probes it.
@@ -138,9 +141,9 @@ func ProbeWorker(bin string) (version string, contracts, capabilities []string, 
 // probeWorker runs `weft-worker version --json` and reads worker-version.json
 // strictly. A v1-only worker exits 64 on the unknown subcommand.
 func probeWorker(bin string) *workerInfo {
-	out, failure := runProbe(bin, []string{"version", "--json"}, workerProbeTimeout)
+	out, failure, answered := runProbe(bin, []string{"version", "--json"}, workerProbeTimeout)
 	if failure != "" {
-		return &workerInfo{Failure: failure}
+		return &workerInfo{Failure: failure, unanswered: !answered}
 	}
 	var doc struct {
 		ContractVersion string   `json:"contract_version"`
@@ -198,8 +201,9 @@ func decodeWorkerDoc(doc []byte, dst any, keys ...string) string {
 // runProbe runs worker_bin once, bounded: stdin and stderr are the null
 // device, stdout is capped, the environment carries no credential, and the
 // process group is killed at the timeout and once the probe exits. The
-// failure it returns names the bound or exit, never what the probe printed.
-func runProbe(bin string, args []string, timeout time.Duration) ([]byte, string) {
+// failure it returns names the bound or exit, never what the probe printed;
+// answered is whether worker_bin ran and ended by itself.
+func runProbe(bin string, args []string, timeout time.Duration) (doc []byte, failure string, answered bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
@@ -211,22 +215,22 @@ func runProbe(bin string, args []string, timeout time.Duration) ([]byte, string)
 	cmd.Stdout = out
 	err := cmd.Start()
 	if err != nil {
-		return nil, "could not start: " + err.Error()
+		return nil, "could not start: " + err.Error(), false
 	}
 	err = cmd.Wait()
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	var exit *exec.ExitError
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		return nil, fmt.Sprintf("killed at its %s bound", timeout)
+		return nil, fmt.Sprintf("killed at its %s bound", timeout), false
 	case out.over:
-		return nil, fmt.Sprintf("stdout exceeded %d bytes", probeStdoutLimit)
+		return nil, fmt.Sprintf("stdout exceeded %d bytes", probeStdoutLimit), true
 	case errors.As(err, &exit) && exit.ExitCode() >= 0:
-		return nil, fmt.Sprintf("exited %d", exit.ExitCode())
+		return nil, fmt.Sprintf("exited %d", exit.ExitCode()), true
 	case err != nil:
-		return nil, "did not exit cleanly"
+		return nil, "did not exit cleanly", false
 	}
-	return out.buf.Bytes(), ""
+	return out.buf.Bytes(), "", true
 }
 
 // probeEnviron is a probe's from-scratch environment: what a CLI needs to

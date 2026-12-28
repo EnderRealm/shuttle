@@ -78,7 +78,7 @@ func (s *Supervisor) readEvents(run *ledger.WeftRun, segment ledger.WeftSegment,
 		r.landCommit, r.landBase = reconcileCommit(run)
 		handlers = r.reconcileHandlers()
 	case segment.Kind == ledger.WeftSegmentCleanup || segment.Kind == ledger.WeftSegmentArchive:
-		handlers = map[string]eventHandler{"maintained": r.maintained}
+		handlers = r.maintenanceHandlers()
 	case contract == WorkerContractV2:
 		handlers = r.v2Handlers()
 	default:
@@ -90,18 +90,14 @@ func (s *Supervisor) readEvents(run *ledger.WeftRun, segment ledger.WeftSegment,
 }
 
 func (r *segmentStream) read(handlers map[string]eventHandler, stdout io.Reader, record io.Writer) workerRead {
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 1<<20)
+	scanner := eventScanner(stdout)
 	for scanner.Scan() {
 		line := append([]byte(nil), scanner.Bytes()...)
-		var kind struct {
-			Event string `json:"event"`
-		}
-		kindErr := json.Unmarshal(line, &kind)
+		name, nameErr := eventName(line)
 		// Every line but an output chunk is recorded verbatim. Output is
 		// retained in the ledger under its caps; recording it here too would
 		// keep all of a verbose worker's text on disk, past any retention.
-		if kindErr != nil || kind.Event != "output" {
+		if nameErr != nil || name != "output" {
 			if _, err := record.Write(append(line, '\n')); err != nil {
 				return workerRead{err: err}
 			}
@@ -109,12 +105,12 @@ func (r *segmentStream) read(handlers map[string]eventHandler, stdout io.Reader,
 		if r.terminal {
 			return workerRead{terminal: true, err: fmt.Errorf("worker event followed a terminal event")}
 		}
-		if kindErr != nil {
-			return workerRead{err: fmt.Errorf("a worker line is not a JSON object naming an event")}
+		if nameErr != nil {
+			return workerRead{err: nameErr}
 		}
-		handle := handlers[kind.Event]
+		handle := handlers[name]
 		if handle == nil {
-			return workerRead{err: fmt.Errorf("a worker line names an event this contract does not declare")}
+			return workerRead{err: errUndeclaredEvent}
 		}
 		if err := handle(line); err != nil {
 			return workerRead{err: err}
@@ -126,6 +122,26 @@ func (r *segmentStream) read(handlers map[string]eventHandler, stdout io.Reader,
 		return workerRead{terminal: r.terminal, err: err}
 	}
 	return workerRead{terminal: r.terminal}
+}
+
+// eventScanner reads a worker's stdout line by line, to the longest line this
+// host takes.
+func eventScanner(stdout io.Reader) *bufio.Scanner {
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 1<<20)
+	return scanner
+}
+
+var errUndeclaredEvent = errors.New("a worker line names an event this contract does not declare")
+
+func eventName(line []byte) (string, error) {
+	var kind struct {
+		Event string `json:"event"`
+	}
+	if err := json.Unmarshal(line, &kind); err != nil {
+		return "", fmt.Errorf("a worker line is not a JSON object naming an event")
+	}
+	return kind.Event, nil
 }
 
 // v1Handlers are weft-remote/v1's segment events.
@@ -281,13 +297,11 @@ func (r *segmentStream) checkHello(event helloEvent) error {
 	if !r.first || event.Worktree != run.Worktree || event.Ticket != run.Ticket || event.Project != run.Project {
 		return fmt.Errorf("hello does not match the claimed run")
 	}
-	if event.Branch != run.Branch || event.Criteria == "" {
-		return fmt.Errorf("hello branch or criteria does not match the protocol")
+	if event.Branch != run.Branch {
+		return errHelloProtocol
 	}
-	for _, stage := range event.Stages {
-		if stage.Stage == "" || stage.Backend == "" {
-			return fmt.Errorf("hello carries an invalid stage plan")
-		}
+	if err := event.check(); err != nil {
+		return err
 	}
 	expectedResume := latestWorkerBefore(run, r.segment.Segment)
 	if text(event.Resumed) != expectedResume {
@@ -344,9 +358,8 @@ func (r *segmentStream) recordStage(event stageEvent, reported json.RawMessage) 
 	if err := r.afterHello("stage"); err != nil {
 		return err
 	}
-	if event.Stage == "" || event.Occurrence < 1 || event.Attempt < 1 ||
-		!oneOf(event.State, "running", "done", "failed", "needs_input", "stopped") {
-		return fmt.Errorf("invalid stage transition")
+	if err := event.check(); err != nil {
+		return err
 	}
 	verification, err := stageVerification(event, reported)
 	if err != nil {
@@ -389,27 +402,15 @@ func (r *segmentStream) parked(line []byte) error {
 	if r.graded != nil {
 		return fmt.Errorf("parked after graded")
 	}
-	if event.WorkerOutcome != "blocked" || event.Occurrence < 1 || event.Attempt < 1 {
-		return fmt.Errorf("invalid parked event")
+	if err := event.check(); err != nil {
+		return err
 	}
-	// A park carries the legacy question or, from weft-worker/v2, structured
-	// questions — never both, never neither (§6.5) — and is stored as asked.
 	var questions json.RawMessage
-	switch {
-	case event.Question != nil && event.Questions == nil:
-		if *event.Question == "" || len(*event.Question) > maxAnswerBytes {
-			return fmt.Errorf("invalid parked event")
-		}
-	case event.Question == nil && event.Questions != nil && r.contract == WorkerContractV2:
-		if err := checkQuestions(event.Questions); err != nil {
-			return fmt.Errorf("invalid parked event: %w", err)
-		}
+	if event.Questions != nil {
 		var err error
 		if questions, err = json.Marshal(event.Questions); err != nil {
 			return err
 		}
-	default:
-		return fmt.Errorf("invalid parked event: it must carry exactly one of question and questions")
 	}
 	r.s.stateMu.Lock()
 	_, err := r.s.store.RecordWeftParked(r.run.ID, r.segment.Segment, event.Stage,
@@ -489,11 +490,8 @@ func (r *segmentStream) output(line []byte) error {
 	if err := r.afterHello("output"); err != nil {
 		return err
 	}
-	if event.Stage == "" || event.Occurrence < 1 || event.Attempt < 1 {
-		return fmt.Errorf("invalid output event")
-	}
-	if event.Text == nil {
-		return fmt.Errorf("output field text is missing or null")
+	if err := event.check(); err != nil {
+		return err
 	}
 	attempt := ledger.WeftAttempt{Segment: r.segment.Segment, Stage: event.Stage, Occurrence: event.Occurrence, Attempt: event.Attempt}
 	if want := r.chunks[attempt] + 1; event.Chunk != want {
@@ -525,9 +523,8 @@ func (r *segmentStream) liveness(line []byte) error {
 	if err := r.afterHello("liveness"); err != nil {
 		return err
 	}
-	if _, err := time.Parse(time.RFC3339Nano, event.LastEventAt); err != nil || event.Stage == "" ||
-		event.Occurrence < 1 || event.Attempt < 1 {
-		return fmt.Errorf("invalid liveness event")
+	if err := event.check(); err != nil {
+		return err
 	}
 	r.s.stateMu.Lock()
 	err := r.s.store.RecordWeftLiveness(r.run.ID, ledger.WeftLiveness{
@@ -559,10 +556,12 @@ func (r *segmentStream) allowance(line []byte) error {
 	if err := r.afterHello("allowance"); err != nil {
 		return err
 	}
-	windows, err := allowanceWindows(event.Windows)
-	if _, terr := time.Parse(time.RFC3339Nano, event.ObservedAt); err != nil || terr != nil ||
-		event.Provider != "claude" || event.Source != "claude_stream" {
-		return fmt.Errorf("invalid allowance event")
+	if err := event.check(); err != nil {
+		return err
+	}
+	windows, err := json.Marshal(event.Windows)
+	if err != nil {
+		return err
 	}
 	r.s.stateMu.Lock()
 	_, err = r.s.store.RecordWeftAllowance(ledger.WeftAllowance{
@@ -590,8 +589,8 @@ func (r *segmentStream) gradedEvent(line []byte) error {
 	if r.graded != nil {
 		return fmt.Errorf("graded twice in one segment")
 	}
-	if !oneOf(event.Outcome, "finished", "halted", "failed", "stopped") {
-		return fmt.Errorf("graded outcome is not finished, halted, failed or stopped")
+	if err := event.check(); err != nil {
+		return err
 	}
 	r.graded, r.landCommit = &event, text(event.Head)
 	if !r.land && rawJSON(event.Summary) != nil {
@@ -644,8 +643,9 @@ func (r *segmentStream) summarizedEvent(line []byte) error {
 		return fmt.Errorf("summarized after the segment's summary was already reported")
 	case r.intended:
 		return fmt.Errorf("summarized after a land_intent")
-	case !bytes.HasPrefix(event.Summary, []byte("{")):
-		return fmt.Errorf("summarized field summary is not an object")
+	}
+	if err := event.check(); err != nil {
+		return err
 	}
 	r.summarized = true
 	if !r.land {
@@ -669,8 +669,8 @@ func (r *segmentStream) endedV2(line []byte) error {
 	if err := validateEnvelopeAt(event.envelope, r.contract, r.run, r.segment, r.seq, r.workerID, refusal); err != nil {
 		return err
 	}
-	if !oneOf(event.Outcome, "finished", "halted", "failed", "stopped") {
-		return fmt.Errorf("ended outcome is not finished, halted, failed or stopped")
+	if err := event.checkOutcome(); err != nil {
+		return err
 	}
 	landing := event.Landing.landing()
 	if landing.State != ledger.WeftSettlementNone && (!r.land || r.graded == nil) {
@@ -801,6 +801,20 @@ type helloEvent struct {
 	Stages        []helloStage      `json:"stages"`
 }
 
+var errHelloProtocol = errors.New("hello branch or criteria does not match the protocol")
+
+func (e *helloEvent) check() error {
+	if e.Criteria == "" {
+		return errHelloProtocol
+	}
+	for _, stage := range e.Stages {
+		if stage.Stage == "" || stage.Backend == "" {
+			return fmt.Errorf("hello carries an invalid stage plan")
+		}
+	}
+	return nil
+}
+
 type helloV2Event struct {
 	helloEvent
 	Capabilities []string `json:"capabilities"`
@@ -833,11 +847,27 @@ type stageEvent struct {
 	Tokens       json.RawMessage `json:"tokens"`
 }
 
+func (e *stageEvent) check() error {
+	if e.Stage == "" || e.Occurrence < 1 || e.Attempt < 1 ||
+		!oneOf(e.State, "running", "done", "failed", "needs_input", "stopped") {
+		return fmt.Errorf("invalid stage transition")
+	}
+	return nil
+}
+
 // stageV2Event's Verification is nil where the event has no such key, and the
 // literal null, which the contract refuses, where it is null.
 type stageV2Event struct {
 	stageEvent
 	Verification json.RawMessage `json:"verification"`
+}
+
+func (e *stageV2Event) check() error {
+	if err := e.stageEvent.check(); err != nil {
+		return err
+	}
+	_, err := stageVerification(e.stageEvent, e.Verification)
+	return err
 }
 
 type parkedEvent struct {
@@ -850,6 +880,27 @@ type parkedEvent struct {
 	Questions     []choiceQuestion `json:"questions"`
 	Head          string           `json:"head"`
 	Summary       json.RawMessage  `json:"summary"`
+}
+
+// check holds a park to its form: the legacy question or, from
+// weft-worker/v2, structured questions — never both, never neither (§6.5).
+func (e *parkedEvent) check() error {
+	if e.WorkerOutcome != "blocked" || e.Occurrence < 1 || e.Attempt < 1 {
+		return fmt.Errorf("invalid parked event")
+	}
+	switch {
+	case e.Question != nil && e.Questions == nil:
+		if *e.Question == "" || len(*e.Question) > maxAnswerBytes {
+			return fmt.Errorf("invalid parked event")
+		}
+	case e.Question == nil && e.Questions != nil && e.ContractVersion == WorkerContractV2:
+		if err := checkQuestions(e.Questions); err != nil {
+			return fmt.Errorf("invalid parked event: %w", err)
+		}
+	default:
+		return fmt.Errorf("invalid parked event: it must carry exactly one of question and questions")
+	}
+	return nil
 }
 
 type endedEvent struct {
@@ -879,6 +930,16 @@ type outputEvent struct {
 	Text *string `json:"text"`
 }
 
+func (e *outputEvent) check() error {
+	if e.Stage == "" || e.Occurrence < 1 || e.Attempt < 1 {
+		return fmt.Errorf("invalid output event")
+	}
+	if e.Text == nil {
+		return fmt.Errorf("output field text is missing or null")
+	}
+	return nil
+}
+
 type livenessEvent struct {
 	envelope
 	Stage       string `json:"stage"`
@@ -886,6 +947,14 @@ type livenessEvent struct {
 	Attempt     int    `json:"attempt"`
 	Stalled     bool   `json:"stalled"`
 	LastEventAt string `json:"last_event_at"`
+}
+
+func (e *livenessEvent) check() error {
+	if _, err := time.Parse(time.RFC3339Nano, e.LastEventAt); err != nil || e.Stage == "" ||
+		e.Occurrence < 1 || e.Attempt < 1 {
+		return fmt.Errorf("invalid liveness event")
+	}
+	return nil
 }
 
 type allowanceEvent struct {
@@ -896,6 +965,15 @@ type allowanceEvent struct {
 	Windows    []allowanceWindow `json:"windows"`
 }
 
+func (e *allowanceEvent) check() error {
+	_, err := allowanceWindows(e.Windows)
+	if _, terr := time.Parse(time.RFC3339Nano, e.ObservedAt); err != nil || terr != nil ||
+		e.Provider != "claude" || e.Source != "claude_stream" {
+		return fmt.Errorf("invalid allowance event")
+	}
+	return nil
+}
+
 type gradedEvent struct {
 	envelope
 	Outcome string          `json:"outcome"`
@@ -904,6 +982,13 @@ type gradedEvent struct {
 	Detail  *string         `json:"detail"`
 	Head    *string         `json:"head"`
 	Summary json.RawMessage `json:"summary"`
+}
+
+func (e *gradedEvent) check() error {
+	if !oneOf(e.Outcome, "finished", "halted", "failed", "stopped") {
+		return fmt.Errorf("graded outcome is not finished, halted, failed or stopped")
+	}
+	return nil
 }
 
 func (e *gradedEvent) halt() (stage, reason, detail string) {
@@ -918,12 +1003,26 @@ type summarizedEvent struct {
 	Summary json.RawMessage `json:"summary"`
 }
 
+func (e *summarizedEvent) check() error {
+	if !bytes.HasPrefix(e.Summary, []byte("{")) {
+		return fmt.Errorf("summarized field summary is not an object")
+	}
+	return nil
+}
+
 type endedV2Event struct {
 	envelope
 	Outcome string        `json:"outcome"`
 	Failure *string       `json:"failure"`
 	Detail  *string       `json:"detail"`
 	Landing landingReport `json:"landing"`
+}
+
+func (e *endedV2Event) checkOutcome() error {
+	if !oneOf(e.Outcome, "finished", "halted", "failed", "stopped") {
+		return fmt.Errorf("ended outcome is not finished, halted, failed or stopped")
+	}
+	return nil
 }
 
 // validateEnvelopeAt checks an event's envelope against the launched segment

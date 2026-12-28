@@ -380,6 +380,22 @@ func checkLandingTx(tx *sql.Tx, runID string, segment int, l WeftLanding) error 
 				return fmt.Errorf("landing reported landed with %s not done", step)
 			}
 		}
+	case WeftSettlementNone:
+		if outcome.String == "finished" {
+			return fmt.Errorf("landing reported not_applicable after a finished grade")
+		}
+		if len(steps) > 0 || l.Step != "" || l.Reason != "" {
+			return fmt.Errorf("landing reported not_applicable after a landing step was recorded")
+		}
+	}
+	return l.Check()
+}
+
+// Check holds a reported landing to the form its state requires, whatever run
+// reported it. What a not_applicable landing may carry depends on the run.
+func (l WeftLanding) Check() error {
+	switch l.State {
+	case WeftSettlementLanded:
 		if l.Branch == "" || l.Commit == "" || l.Step != "" || l.Reason != "" {
 			return fmt.Errorf("a landed landing names its branch and commit and no step or reason")
 		}
@@ -389,12 +405,6 @@ func checkLandingTx(tx *sql.Tx, runID string, segment int, l WeftLanding) error 
 			return fmt.Errorf("a landing that did not land names its step and reason")
 		}
 	case WeftSettlementNone:
-		if outcome.String == "finished" {
-			return fmt.Errorf("landing reported not_applicable after a finished grade")
-		}
-		if len(steps) > 0 || l.Step != "" || l.Reason != "" {
-			return fmt.Errorf("landing reported not_applicable after a landing step was recorded")
-		}
 	default:
 		return fmt.Errorf("landing state is not landed, not_landed or not_applicable")
 	}

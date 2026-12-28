@@ -59,7 +59,7 @@ func (s *Service) probeCodex(force bool) {
 // an observation newer than the one held. What it logs is the outcome class
 // and a bounded failure, never what the probe printed.
 func (s *Service) runCodexProbe() {
-	out, failure := runProbe(s.cfg.Weft.WorkerBin,
+	out, failure, _ := runProbe(s.cfg.Weft.WorkerBin,
 		[]string{"allowance-probe", "--contract", WorkerContractV2, "--provider", "codex"}, providerProbeTimeout)
 	outcome, detail := probeFailed, failure
 	if failure == "" {

@@ -1,6 +1,7 @@
 package weftremote
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 
@@ -33,6 +34,13 @@ type landIntentEvent struct {
 	Base   string `json:"base"`
 }
 
+func (e *landIntentEvent) check() error {
+	if !slices.Contains(ledger.WeftLandSteps, e.Step) {
+		return fmt.Errorf("land_intent names no landing step")
+	}
+	return nil
+}
+
 type landStepResultEvent struct {
 	envelope
 	Step   string  `json:"step"`
@@ -40,6 +48,16 @@ type landStepResultEvent struct {
 	Branch string  `json:"branch"`
 	Commit string  `json:"commit"`
 	Detail *string `json:"detail"`
+}
+
+func (e *landStepResultEvent) check() error {
+	if !slices.Contains(ledger.WeftLandSteps, e.Step) {
+		return fmt.Errorf("land_step_result names no landing step")
+	}
+	if !oneOf(e.Result, "done", "refused", "failed") {
+		return fmt.Errorf("land_step_result result is not done, refused or failed")
+	}
+	return nil
 }
 
 type observedEvent struct {
@@ -51,6 +69,17 @@ type observedEvent struct {
 	Push        string  `json:"push"`
 	MarkDone    string  `json:"mark_done"`
 	Detail      *string `json:"detail"`
+}
+
+func (e *observedEvent) check() error {
+	switch {
+	case e.Outcome != nil && !oneOf(*e.Outcome, "finished", "halted", "failed", "stopped"):
+		return fmt.Errorf("observed outcome is not finished, halted, failed or stopped")
+	case !oneOf(e.FastForward, "done", "not_done") || !oneOf(e.Push, "done", "not_done", "unknown") ||
+		!oneOf(e.MarkDone, "done", "not_done", "unknown"):
+		return fmt.Errorf("observed reports a step as other than done, not_done or unknown")
+	}
+	return nil
 }
 
 type reconciledEvent struct {
@@ -68,6 +97,27 @@ type maintainedEvent struct {
 	Detail          *string `json:"detail"`
 }
 
+var errArchiveDone = errors.New("an archive done names the run's archive ref at the head its fresh entry archives and removed the worktree")
+
+func (e *maintainedEvent) check() error {
+	done := e.Result == "done"
+	switch {
+	case !oneOf(e.Op, ledger.WeftSegmentCleanup, ledger.WeftSegmentArchive):
+		return fmt.Errorf("maintained op is not cleanup or archive")
+	case !oneOf(e.Result, "done", "refused"):
+		return fmt.Errorf("maintained result is not done or refused")
+	case !done && text(e.Detail) == "":
+		return fmt.Errorf("a refused %s carries its reason", e.Op)
+	case done && e.Op == ledger.WeftSegmentCleanup && e.ArchiveRef != nil:
+		// A worktree already gone is done with worktree_removed false, and
+		// settles the run cleaned all the same (§6.8).
+		return fmt.Errorf("a cleanup done wrote no archive ref")
+	case done && e.Op == ledger.WeftSegmentArchive && text(e.ArchiveRef) != ledger.WeftArchiveRef(e.RunID):
+		return errArchiveDone
+	}
+	return nil
+}
+
 // reconcileHandlers are a reconcile's events: observed first, the steps it
 // takes under fresh intents, and reconciled.
 func (r *segmentStream) reconcileHandlers() map[string]eventHandler {
@@ -75,6 +125,11 @@ func (r *segmentStream) reconcileHandlers() map[string]eventHandler {
 		"observed": r.observedEvent, "land_intent": r.landIntent, "land_step_result": r.landStepResult,
 		"reconciled": r.reconciled,
 	}
+}
+
+// maintenanceHandlers are a cleanup's or archive's one event.
+func (r *segmentStream) maintenanceHandlers() map[string]eventHandler {
+	return map[string]eventHandler{"maintained": r.maintained}
 }
 
 // maintenanceEnvelope checks a reconcile, cleanup or archive event, whose
@@ -112,9 +167,10 @@ func (r *segmentStream) landIntent(line []byte) error {
 	if err := r.landEnvelope(event.envelope); err != nil {
 		return err
 	}
+	if err := event.check(); err != nil {
+		return err
+	}
 	switch {
-	case !slices.Contains(ledger.WeftLandSteps, event.Step):
-		return fmt.Errorf("land_intent names no landing step")
 	case r.intent != "":
 		return fmt.Errorf("land_intent %s before %s reported its result", event.Step, r.intent)
 	case r.landCommit == "" || r.landBase == "":
@@ -155,9 +211,11 @@ func (r *segmentStream) landStepResult(line []byte) error {
 		return fmt.Errorf("land_step_result for a step other than the one intended")
 	case !r.acked:
 		return fmt.Errorf("land_step_result for %s, which the host did not acknowledge", event.Step)
-	case !oneOf(event.Result, "done", "refused", "failed"):
-		return fmt.Errorf("land_step_result result is not done, refused or failed")
-	case event.Commit != r.landCommit:
+	}
+	if err := event.check(); err != nil {
+		return err
+	}
+	if event.Commit != r.landCommit {
 		return fmt.Errorf("land_step_result names a commit other than the one intended")
 	}
 	r.s.stateMu.Lock()
@@ -205,14 +263,13 @@ func (r *segmentStream) observedEvent(line []byte) error {
 	if err := r.maintenanceEnvelope(event.envelope); err != nil {
 		return err
 	}
-	switch {
-	case !r.first:
+	if !r.first {
 		return fmt.Errorf("observed is not a reconcile's first event")
-	case event.Outcome != nil && !oneOf(*event.Outcome, "finished", "halted", "failed", "stopped"):
-		return fmt.Errorf("observed outcome is not finished, halted, failed or stopped")
-	case !oneOf(event.FastForward, "done", "not_done") || !oneOf(event.Push, "done", "not_done", "unknown") ||
-		!oneOf(event.MarkDone, "done", "not_done", "unknown"):
-		return fmt.Errorf("observed reports a step as other than done, not_done or unknown")
+	}
+	if err := event.check(); err != nil {
+		return err
+	}
+	switch {
 	case r.landCommit != "" && event.Commit != nil && *event.Commit != r.landCommit:
 		return fmt.Errorf("observed names a commit other than the graded head")
 	case r.landCommit != "" && text(event.Outcome) != "finished":
@@ -293,18 +350,13 @@ func (r *segmentStream) maintained(line []byte) error {
 		return fmt.Errorf("maintained is not the segment's first event")
 	case event.Op != r.segment.Kind:
 		return fmt.Errorf("maintained op is not the segment's kind")
-	case !oneOf(event.Result, "done", "refused"):
-		return fmt.Errorf("maintained result is not done or refused")
-	case !done && text(event.Detail) == "":
-		return fmt.Errorf("a refused %s carries its reason", event.Op)
-	case done && event.Op == ledger.WeftSegmentCleanup && event.ArchiveRef != nil:
-		// A worktree already gone is done with worktree_removed false, and
-		// settles the run cleaned all the same (§6.8).
-		return fmt.Errorf("a cleanup done wrote no archive ref")
-	case done && event.Op == ledger.WeftSegmentArchive &&
-		(text(event.ArchiveRef) != ledger.WeftArchiveRef(r.run.ID) || text(event.Head) != archiveHead ||
-			(!event.WorktreeRemoved && r.run.Disposition != ledger.WeftDispositionCleaned)):
-		return fmt.Errorf("an archive done names the run's archive ref at the head its fresh entry archives and removed the worktree")
+	}
+	if err := event.check(); err != nil {
+		return err
+	}
+	if done && event.Op == ledger.WeftSegmentArchive &&
+		(text(event.Head) != archiveHead || (!event.WorktreeRemoved && r.run.Disposition != ledger.WeftDispositionCleaned)) {
+		return errArchiveDone
 	}
 	r.s.stateMu.Lock()
 	held, err := r.s.store.RecordWeftMaintained(r.run.ID, r.segment.Segment, event.Op, event.Result, text(event.Detail))
