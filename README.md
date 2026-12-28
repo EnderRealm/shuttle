@@ -286,6 +286,14 @@ those fields spends it. With `report_intake` set, `GET /v2/report-token` hands a
 client the token for its sender, with `http://<weft.listen>` as the intake's origin;
 unset, `report_token` is declared not served.
 
+`POST /v2/tickets/<project>/<slug>/correct` replaces any of a backlog ticket's title,
+description and acceptance criteria and marks it ready in one write to tk
+(weft-service/v2 §5.11), held to the `updated` the client read. On a groomed report or a
+finding nobody has decided it is also the promote, which the report's undo takes back;
+on any other ticket a status edit to `backlog` does. Either way the corrected text stays.
+The report's words, the pictures, the notes and every field not given stay as they were,
+and no log or event carries the text.
+
 Every ticket row also carries what an observer put on it for a person to decide
 (weft-service/v2 §5.9): a ticket it reopened, with its notebook entry, the reopen action
 and the absent reading's facts and interpretation; or a ticket it opened as a finding,

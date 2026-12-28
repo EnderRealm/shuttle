@@ -215,6 +215,19 @@ A host in tk's hosted mode also needs its tk server on a build with `clear_field
 (ticket/create-groom-ticket-04c0): a groom that answers a note and assumes nothing clears the last
 groom's assumptions with it.
 
+### Precondition for the first release that declares `ticket_correct`
+
+The `ticket_correct` capability (weft-service/v2 §5.11) is the next such value, from
+shuttle/apply-corrected-grooming-8ba7. This host declares it on every build, and serves it. Clients
+from before weft/contract-correct-ticket-f195 refuse a discovery document carrying the id, and so the
+host. That includes the builds of the sections above.
+
+**Do not tag that release until every client in use, the desktop on both Macs and the iPhone app,
+runs a build from weft/contract-correct-ticket-f195 or later.** Such a build works against a host with
+or without the id, so the clients can be updated well ahead of the tag. The same holds for a
+`make install` of this code. Do not roll a client back past that build afterwards. weft's
+`docs/upgrade-runbook.md`, "Serving `ticket_correct` (§5.11)", is the rollout.
+
 ## Releases are the deploy channel
 
 A tagged release is the deploy unit: an unreleased commit on `main` reaches a host only in a

@@ -28,7 +28,7 @@ type ticketEditRequest struct {
 	ReadPriority    *int    `json:"read_priority"`
 }
 
-// handleTicketEdit is one of the host's two ticket writes (§5.4): a ticket's
+// handleTicketEdit is one of the host's six ticket writes (§5.4): a ticket's
 // status, its priority or both, written through pkg/ticket and nothing else
 // with them. Its refusals come in the contract's order, and each writes
 // nothing.
@@ -64,7 +64,7 @@ type editGuard func(id, verb string) error
 // found in.
 type ticketWrite func(guard editGuard, tickets ticketStore, c *catalog, id string) (bool, error)
 
-// writeTicket is the commit of a ticket write (§5.4, §5.5, §5.8): refused
+// writeTicket is the commit of a ticket write (§5.4, §5.5, §5.8, §5.11): refused
 // where the ticket is not on this host, otherwise write, run under the state
 // lock and answered with the ticket as GET reads it afterwards. The stored
 // report the ticket came from is read here, outside the ledger transaction; no

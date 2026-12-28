@@ -70,8 +70,10 @@ func (h *hostedTickets) Get(id string) (*ticket.Ticket, error) {
 func (h *hostedTickets) Snapshot() (*ticket.Snapshot, error) { return h.snap, nil }
 
 // saveEdit sends what t changes of the ticket the snapshot holds and nothing
-// else, on the precondition of that read. An edit has no action id: one whose
-// answer was lost is refused as a conflict when retried, not applied twice.
+// else, on the precondition of that read. Of the body that is the description
+// and the acceptance criteria, the sections a host's write changes. An edit has
+// no action id: one whose answer was lost is refused as a conflict when
+// retried, not applied twice.
 func (h *hostedTickets) saveEdit(t *ticket.Ticket, statusSet bool) ([]string, error) {
 	held, ok := h.snap.Get(t.ID)
 	if !ok {
@@ -80,6 +82,17 @@ func (h *hostedTickets) saveEdit(t *ticket.Ticket, statusSet bool) ([]string, er
 	args := map[string]any{"id": t.ID, "precondition": t.Precondition()}
 	if statusSet {
 		args["status"] = t.Status
+	}
+	if t.Title != held.Title {
+		args["title"] = t.Title
+	}
+	description, _, acceptance, _ := ticket.BodySections(t.Body)
+	heldDescription, _, heldAcceptance, _ := ticket.BodySections(held.Body)
+	if description != heldDescription {
+		args["description"] = description
+	}
+	if acceptance != heldAcceptance {
+		args["acceptance"] = acceptance
 	}
 	if t.Priority != held.Priority {
 		args["priority"] = t.Priority

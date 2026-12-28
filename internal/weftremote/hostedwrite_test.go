@@ -1,8 +1,10 @@
 package weftremote
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -89,6 +91,10 @@ func reopens(id, action string) operatorWrite {
 		doc, _ := json.Marshal(map[string]any{"contract_version": ServiceVersion, "action": action, "read_updated": updated})
 		return string(doc)
 	}}
+}
+
+func corrects(id string, title, description, acceptance any) operatorWrite {
+	return operatorWrite{id, "correct", func(updated any) string { return correctBody(title, description, acceptance, updated) }}
 }
 
 func (h *writeHost) write(w operatorWrite, key string) response {
@@ -209,6 +215,17 @@ var operatorWrites = []struct {
 		moves(groomedReport, "close"),
 		moves(groomingReport, "promote"),
 		moves(noReport, "promote"),
+	}},
+	{"correct", func(t *testing.T) *writeHost { return hostOf(newCorrectStudio(t, false).studio) }, []operatorWrite{
+		corrects(inboxReport, "Another title", "Another why.\n\n", "\n- One.\n  test: look\n- Two.\n"),
+		corrects(inboxReport, "A third title", nil, nil),
+		moves(inboxReport, "undo"),
+		corrects(inboxReport, nil, nil, "- Three."),
+		corrects(groomedReport, nil, "A why where there was none.", nil),
+		corrects(noReport, nil, nil, "- Criteria where there were none."),
+		corrects(keptReport, nil, "A why cut short.</"+"description>", nil),
+		corrects(keptReport, "A title may end in </"+"description>", nil, nil),
+		corrects(groomingReport, "Another title", nil, nil),
 	}},
 }
 
@@ -371,6 +388,22 @@ var staleWrites = []struct {
 	{func(t *testing.T) *writeHost { return hostOf(newTestStudio(t)) }, tests(testedTicket, "pass", []int{}, nil)},
 	{reopenWriteHost, reopens(reopenedStep, "leave_done")},
 	{reportWriteHost, moves(groomedReport, "promote")},
+	{reportWriteHost, corrects(groomedReport, "Another title", "Another why.", "- Another criterion.")},
+}
+
+// readArgs are the arguments of a write sent to the tk server, which is still
+// to be served.
+func readArgs(t *testing.T, r *http.Request) map[string]any {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Error(err)
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	var args map[string]any
+	if err := json.Unmarshal(body, &args); err != nil {
+		t.Error(err)
+	}
+	return args
 }
 
 // A write decided on a state the ticket has left is a conflict and writes

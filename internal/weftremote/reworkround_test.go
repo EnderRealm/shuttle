@@ -467,7 +467,7 @@ func TestReworkNotesCapability(t *testing.T) {
 	h := newRoundHost(t, false)
 	declared := func() (any, any) {
 		service := h.get("/v2/service").body["service"].(map[string]any)
-		listed := service["capabilities"].([]any)
+		listed := undeclared(service["capabilities"].([]any), ticketCorrectCapability)
 		return listed[len(listed)-1], service["conformance"]
 	}
 	var serving map[string]any

@@ -754,13 +754,14 @@ func (t *WeftTx) runGuard(run *WeftRun) error {
 	return t.guard(run.Ticket, trial.TKStoreRoot, run.RepositoryID, run.ID)
 }
 
-// EditGuard is §5.4's guard on a ticket edit, and §5.5's on a ticket's test
-// and §5.8's on a report's move: §6.2's with no run excepted, reaching every
-// run whose settlement is reconciling and every waiting or archiving entry but
-// a cleanup, which writes no ticket status. Each of those may still write the
-// ticket's status, so a hand edit never races it. An edit is of the host
-// catalog's ticket, which no trial run or entry writes. verb is what the
-// refusal says to do once nothing holds the ticket.
+// EditGuard is §5.4's guard on a ticket edit, and §5.5's on a ticket's test,
+// §5.8's on a report's move and §5.11's on a correction: §6.2's with no run
+// excepted, reaching every run whose settlement is reconciling and every
+// waiting or archiving entry but a cleanup, which writes no ticket status.
+// Each of those may still write the ticket's status, so a hand edit never
+// races it. An edit is of the host catalog's ticket, which no trial run or
+// entry writes. verb is what the refusal says to do once nothing holds the
+// ticket.
 func (t *WeftTx) EditGuard(ticket, verb string) error {
 	var run, phase, settlement string
 	err := t.tx.QueryRow(`SELECT id,phase,settlement_state FROM weft_runs WHERE ticket=? AND `+weftRunStore+`='' AND (phase IN (?,?,?,?) OR settlement_state=?)

@@ -40,7 +40,7 @@ type ticketTestRequest struct {
 	ReadUpdated     *time.Time `json:"read_updated"`
 }
 
-// handleTicketTest is the other of the host's two ticket writes (§5.5): a
+// handleTicketTest is another of the host's six ticket writes (§5.5): a
 // human's pass, fail or undo of a landed ticket's test, written through
 // pkg/ticket's own actions. Its refusals come in the contract's order, and
 // each writes nothing.

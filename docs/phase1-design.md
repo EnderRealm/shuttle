@@ -814,8 +814,8 @@ the same refusal. There is no fallback to a local store:
   trial entries alone. An entry of the host catalog that waits is the watch's to
   dispatch, which a settled trial segment wakes for it.
 - An operator's ticket write through the weft service (an edit, a mark, a test, a
-  decision on a reopen, a report's move) is judged on a fresh read of the server
-  and held to that read's `precondition`, so a ticket another client moved
+  decision on a reopen, a report's move, a correction) is judged on a fresh read of
+  the server and held to that read's `precondition`, so a ticket another client moved
   meanwhile is a `revision_conflict`. The read, the write and the read back run
   under the service's state lock, ten seconds for all three, and never with a
   ledger transaction open: that would hold SQLite's write lock for as long as the

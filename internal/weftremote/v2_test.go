@@ -615,7 +615,8 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 	// fixture names the ticket that adds it. Archive import, terminals, the folder
 	// picker, ticket edits, queue dismissal, ticket tests, report moves and
 	// binding a project are the host's own and are served (§5.4, §5.5, §5.8,
-	// §5.10, §6.3, §9, §14.3). image_reader is not served with no token
+	// §5.10, §6.3, §9, §14.3), and so are ticket corrections, which the fixture
+	// leaves out (§5.11). image_reader is not served with no token
 	// configured, and says that (§5.6), report_token with no intake configured
 	// (§5.8), and notebook with no notebook held (§5.7). books is not declared
 	// until shuttle/project-books-one-79ba, which a client reads as not served
@@ -657,10 +658,13 @@ func TestServiceDiscoveryMirrorsDevelopmentalSlice(t *testing.T) {
 		}
 	}
 	listed := got["capabilities"].([]any)
-	if last := listed[len(listed)-1]; !reflect.DeepEqual(last, map[string]any{"id": reworkNotesCapability, "state": "not_served", "reason": reworkNotesUnserved}) {
-		t.Errorf("rework_notes with no groomer = %v, want it last and not served", last)
+	if last := listed[len(listed)-2:]; !reflect.DeepEqual(last, []any{
+		map[string]any{"id": reworkNotesCapability, "state": "not_served", "reason": reworkNotesUnserved},
+		map[string]any{"id": ticketCorrectCapability, "state": "served", "reason": nil},
+	}) {
+		t.Errorf("the last two capabilities = %v, want rework_notes not served with no groomer, then ticket_correct served", last)
 	}
-	got["capabilities"] = undeclared(listed, reworkNotesCapability)
+	got["capabilities"] = undeclared(listed, reworkNotesCapability, ticketCorrectCapability)
 	slice["capabilities"] = undeclared(slice["capabilities"].([]any), "books")
 	for _, key := range []string{"service_versions", "worker_versions", "conformance", "capabilities", "limits"} {
 		if !reflect.DeepEqual(got[key], slice[key]) {

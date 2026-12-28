@@ -35,8 +35,8 @@ type capability struct {
 // report_token by the host's report intake and Keychain, notebook by whether
 // the host holds an observer's notebook, and rework_notes by whether it has a
 // groomer; archive import, terminals,
-// the folder picker, ticket edits, queue dismissal, ticket tests, report moves
-// and binding a project are the host's alone and served.
+// the folder picker, ticket edits, queue dismissal, ticket tests, report moves,
+// binding a project and ticket corrections are the host's alone and served.
 var developmentalCapabilities = []capability{
 	{ID: "dashboard"},
 	{ID: "catalog"},
@@ -62,6 +62,7 @@ var developmentalCapabilities = []capability{
 	{ID: reportTokenCapability},
 	{ID: projectBindCapability},
 	{ID: reworkNotesCapability},
+	{ID: ticketCorrectCapability},
 }
 
 // notServedRoutes maps each route of a not-served capability (§3, §4.3) to
@@ -87,6 +88,7 @@ var notServedRoutes = []struct {
 	{http.MethodGet, regexp.MustCompile(`^/v2/observers(/[^/]+/[^/]+/entries(/[^/]+)?)?$`), notebookCapability},
 	{http.MethodPost, regexp.MustCompile(`^/v2/observers/[^/]+/[^/]+/entries(/[^/]+/(revise|retire|observations|corrections))?$`), notebookCapability},
 	{http.MethodPost, projectBind, projectBindCapability},
+	{http.MethodPost, ticketCorrect, ticketCorrectCapability},
 }
 
 // Each route answers its version's errors; §2.5 names the versions this host
@@ -206,6 +208,9 @@ func (s *Service) serveV2(w http.ResponseWriter, r *http.Request, path string) {
 	case r.Method == http.MethodPost && ticketReopen.MatchString(path):
 		m := ticketReopen.FindStringSubmatch(path)
 		s.handleTicketReopen(w, r, m[1], m[2])
+	case r.Method == http.MethodPost && ticketCorrect.MatchString(path):
+		m := ticketCorrect.FindStringSubmatch(path)
+		s.handleTicketCorrect(w, r, m[1], m[2])
 	case r.Method == http.MethodGet && ticketRounds.MatchString(path):
 		m := ticketRounds.FindStringSubmatch(path)
 		s.handleReworkRounds(w, m[1], m[2])
@@ -338,12 +343,12 @@ func (s *Service) notServedMessage(listed []capability, id string) (string, bool
 }
 
 // conformance is complete only when every desktop capability — all but
-// the extensions, trial_launch, image_reader, notebook, report_token and
-// rework_notes — is served (§2.3).
+// the extensions, trial_launch, image_reader, notebook, report_token,
+// rework_notes and ticket_correct — is served (§2.3).
 func conformance(capabilities []capability) string {
 	for _, c := range capabilities {
 		if c.ID != "trial_launch" && c.ID != imageReaderCapability && c.ID != notebookCapability &&
-			c.ID != reportTokenCapability && c.ID != reworkNotesCapability && c.Reason != "" {
+			c.ID != reportTokenCapability && c.ID != reworkNotesCapability && c.ID != ticketCorrectCapability && c.Reason != "" {
 			return "developmental"
 		}
 	}
