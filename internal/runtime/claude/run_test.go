@@ -156,6 +156,28 @@ func TestRunFailureClasses(t *testing.T) {
 	}
 }
 
+// A credential the CLI does not retry is reported on the assistant line alone,
+// under a terminal line whose subtype says success (captured on 2.1.316).
+func TestRejectedKeyWithoutRetryIsAuth(t *testing.T) {
+	stdout, err := os.ReadFile(filepath.Join("testdata", "key-rejected-no-retry.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var transcript, stderr bytes.Buffer
+	out, err := Run(context.Background(), stubOptions(t, stubScript(string(stdout), "exit 1\n")), &transcript, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Class != failure.Auth {
+		t.Errorf("class = %q, want %q (detail %q)", out.Class, failure.Auth, out.Detail)
+	}
+	for _, want := range []string{"credential rejected", errorAuthenticationFailed} {
+		if !strings.Contains(out.Detail, want) {
+			t.Errorf("detail %q does not name %q", out.Detail, want)
+		}
+	}
+}
+
 // The timeout kills the process GROUP, so a grandchild the CLI spawned does
 // not outlive the run (§7.4).
 func TestRunStuckKillsProcessGroup(t *testing.T) {

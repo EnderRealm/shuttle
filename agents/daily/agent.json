@@ -3,7 +3,7 @@
   "description": "Previous-day summary of the coding-agent estate, one email",
   "runtime": {
     "kind": "claude",
-    "auth": "api_key",
+    "auth": "subscription",
     "model": "sonnet",
     "max_turns": 12,
     "max_budget_usd": 1.50,

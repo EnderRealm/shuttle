@@ -17,8 +17,10 @@ const (
 	subtypeDuringExecution = "error_during_execution"
 )
 
-// The system line that reports a rejected credential (§7.4): an API key and a
-// subscription token alike (oauth-rejected.ndjson, captured on 2.1.346).
+// How the CLI reports a rejected credential (§7.4): error is
+// authentication_failed on the system/api_retry line of each retry
+// (oauth-rejected.ndjson, captured on 2.1.346), and on the assistant line
+// alone when it does not retry (key-rejected-no-retry.ndjson, 2.1.316).
 const (
 	subtypeAPIRetry           = "api_retry"
 	errorAuthenticationFailed = "authentication_failed"
@@ -92,6 +94,15 @@ func field[T any](raw json.RawMessage) T {
 	return v
 }
 
+// recordAuthError keeps the auth signal the moment it appears (§7.4): the
+// run's own verdict arrives later as a generic error, or as subtype success
+// under is_error, and neither says the credential was rejected.
+func (s *Stream) recordAuthError(env envelope) {
+	if field[string](env.Error) == errorAuthenticationFailed {
+		s.AuthFailed = true
+	}
+}
+
 // Line feeds one stdout line. An undecodable line is ignored rather than
 // failed on (§7.4): the CLI's stdout is not a contract the harness may abort a
 // paid run over.
@@ -106,13 +117,10 @@ func (s *Stream) Line(line []byte) {
 		case "init":
 			s.SessionID = field[string](env.SessionID)
 		case subtypeAPIRetry:
-			// Recorded the moment it appears (§7.4): the run's own verdict may
-			// arrive later as a generic error, and this is the only line that
-			// says the credential was rejected.
-			if field[string](env.Error) == errorAuthenticationFailed {
-				s.AuthFailed = true
-			}
+			s.recordAuthError(env)
 		}
+	case "assistant":
+		s.recordAuthError(env)
 	case "result":
 		// Terminal for the turn: anything after it is not part of the verdict.
 		if s.Result != nil {

@@ -32,9 +32,9 @@ const stderrTailBytes = 4096
 // transcript and the stderr tail stop wherever the kill found them.
 const abandonedDetail = "descendants outlived SIGKILL; output ends at the kill"
 
-// authDetail is the evidence for the auth class: the one line that says the
-// credential itself was rejected (§7.6).
-const authDetail = "system/" + subtypeAPIRetry + ": " + errorAuthenticationFailed
+// authDetail is the evidence for the auth class (§7.6), whichever line carried
+// it. It becomes the incident's signature, which drops any word with a slash.
+const authDetail = "credential rejected: " + errorAuthenticationFailed
 
 // Outcome is the harness verdict for one launch. Class is empty when the run
 // succeeded, else a §7.6 class; Result is nil when no result line arrived.

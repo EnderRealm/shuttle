@@ -349,20 +349,32 @@ func TestDailyPreflightSchemaConfigAndMail(t *testing.T) {
 	}
 }
 
-// A rejected subscription token pauses its agent as a rejected key does (§7.5).
+// A rejected subscription token pauses its agent as a rejected key does (§7.5),
+// whether the CLI retried it or reported it on the assistant line alone, and
+// the incident names the rejection.
 func TestAuthRejectionUsesExistingPausePolicy(t *testing.T) {
-	for _, auth := range []string{"api_key", "subscription"} {
-		t.Run(auth, func(t *testing.T) {
+	retried := `{"type":"system","subtype":"api_retry","error":"authentication_failed"}`
+	notRetried := `{"type":"assistant","error":"authentication_failed","message":{"role":"assistant","content":[{"type":"text","text":"Invalid API key"}]}}
+{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key","total_cost_usd":0}`
+	for _, tt := range []struct {
+		name, auth, stdout string
+	}{
+		{"api_key", "api_key", retried},
+		{"subscription", "subscription", retried},
+		{"api_key without retry", "api_key", notRetried},
+		{"subscription without retry", "subscription", notRetried},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			p, d, dir, _ := preflightFixture(t)
 			if err := os.WriteFile(p.Config.Paths.ClaudeBin, []byte(`#!/bin/sh
 if [ "$1" = --version ]; then exit 0; fi
 cat >/dev/null
-printf '%s\n' '{"type":"system","subtype":"api_retry","error":"authentication_failed"}'
+printf '%s\n' '`+tt.stdout+`'
 exit 1
 `), 0700); err != nil {
 				t.Fatal(err)
 			}
-			d.Manifest.Runtime.Auth = auth
+			d.Manifest.Runtime.Auth = tt.auth
 			p.Config.Weft.OAuthKeychainItem = "model"
 			_, err := (&AuthTick{}).Check(context.Background(), p, d, dir)
 			var check *CheckError
@@ -387,6 +399,13 @@ exit 1
 			}
 			if !agent.Paused || agent.PausedReason.String != ledger.PauseAuth || agent.FailureStreak != 1 {
 				t.Fatalf("agent: %+v", agent)
+			}
+			incidents, err := store.OpenIncidents()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(incidents) != 1 || !strings.Contains(incidents[0].Signature, "credential rejected") {
+				t.Fatalf("incidents = %+v, want one saying the credential was rejected", incidents)
 			}
 		})
 	}

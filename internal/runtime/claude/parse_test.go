@@ -78,6 +78,17 @@ func TestStreamFixtures(t *testing.T) {
 			numTurns:     1,
 		},
 		{
+			// A rejected API key the CLI did not retry, captured on 2.1.316: no
+			// api_retry line, so the assistant line is the only signal.
+			fixture:      "key-rejected-no-retry.ndjson",
+			sessionID:    "rejected-key-session",
+			authFailed:   true,
+			hasResult:    true,
+			subtype:      "success",
+			costReported: true,
+			numTurns:     1,
+		},
+		{
 			fixture:      "budget-stop.ndjson",
 			sessionID:    "budget-fixture-session",
 			hasResult:    true,

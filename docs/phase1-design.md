@@ -111,7 +111,7 @@ the load (the `.weft.json` rule):
   "description": "Previous-day summary of the coding-agent estate, one email",
   "runtime": {
     "kind": "claude",
-    "auth": "api_key",
+    "auth": "subscription",
     "model": "sonnet",
     "max_turns": 12,
     "max_budget_usd": 1.50,
@@ -283,7 +283,7 @@ denies the state root itself only when that is `~/.shuttle`.
 Secrets are never in this file and never in a plist. Both are Keychain generic
 password items read at use time with `security find-generic-password -s <item> -w`,
 which is what `ghostwheel/shared/secrets.py` does in Python. `shuttle preflight`
-checks both items exist. Absolute binary paths are recorded for the same reason
+checks the items its agents use exist. Absolute binary paths are recorded for the same reason
 loom's `extract.py` hardcodes them: a launchd job inherits nothing from a login
 shell, and a `PATH` lookup that silently finds a different `claude` is worse than a
 missing-file error.
@@ -545,7 +545,7 @@ comes from Keychain at launch and is never written to disk by shuttle:
   the long-lived `claude setup-token` token weft's hosted runs already use, into
   `CLAUDE_CODE_OAUTH_TOKEN`, and bills the subscription. It is not a login under
   `~/.claude`, so the headless-login expiry (claude-code issue 79685) that first kept
-  scheduled runs on `api_key` does not apply. The groomer runs on it.
+  scheduled runs on `api_key` does not apply. Every agent in `agents/` runs on it.
 
 It does not use `--bare`, which was the original mechanism for all of this. `--bare`
 sets `CLAUDE_CODE_SIMPLE=1`, which on CLI 2.1.289 shrinks the built-in tool set to
@@ -599,9 +599,12 @@ in the run directory, no `memory_paths`, and builtin plugins only. The init even
 precedes the first API request, so the test runs on a dummy credential and stops the
 run there.
 
-A subscription token Anthropic rejects produces the same `system/api_retry`
-`authentication_failed` line as a rejected key (captured against the real API on
-2.1.346, `testdata/oauth-rejected.ndjson`), so it is the `auth` class and pauses the
+A credential Anthropic rejects, key or token, is reported in one of two shapes. When
+the CLI retries, each retry is a `system/api_retry` line whose `error` is
+`authentication_failed` (a rejected token on 2.1.346, `testdata/oauth-rejected.ndjson`).
+When it does not, only the `assistant` line carries that `error`, and the `result`
+after it says `subtype: "success"` under `is_error: true` (a rejected key on 2.1.316,
+`testdata/key-rejected-no-retry.ndjson`). Either is the `auth` class and pauses the
 agent (§6.3).
 
 The argv:
@@ -687,9 +690,9 @@ and runs SessionEnd), wait 5 s, SIGKILL the group; `stuck` is the class.
 Stream parsing follows weft's parser exactly and is tested against a copy of its
 NDJSON fixtures: `result` is terminal and is success only when `is_error` is falsy
 and `subtype == "success"`; `error_max_turns`, `error_during_execution` and the
-budget stop are failures that still carry `total_cost_usd`; `system/api_retry` with
-`error == authentication_failed` is recorded as the `auth` class the moment it
-appears; `system/init` supplies `session_id`; `user` and `rate_limit_event` are
+budget stop are failures that still carry `total_cost_usd`; `system/api_retry` or
+`assistant` with `error == authentication_failed` is recorded as the `auth` class the
+moment it appears; `system/init` supplies `session_id`; `user` and `rate_limit_event` are
 ignored; an undecodable line is ignored; `message` may be an object or a string.
 EOF with no `result` is `no_result` (exit 0) or `died` (non-zero).
 
@@ -713,7 +716,7 @@ credential per daemon tick that has a due slot, not per run, and its cost is a r
 | Class | Meaning | Evidence |
 |---|---|---|
 | `preflight` | a check in §7.5 failed | the check's name |
-| `auth` | the model API rejected the credential | api_retry `authentication_failed`, or the auth preflight |
+| `auth` | the model API rejected the credential | `authentication_failed` on an api_retry or assistant line, or the auth preflight |
 | `provider` | an input provider failed | provider name, exit code, stderr tail |
 | `died` | runtime exited non-zero without a result | exit code, stderr tail |
 | `no_result` | runtime exited zero without a result | stderr tail |
@@ -1118,8 +1121,8 @@ it restarts anything.
 - `internal/ledger`: state machine, unique slot claims, streak and incident rules,
   restart marking, both schema guards.
 - `internal/runtime/claude`: the stream parser against copies of weft's
-  `Fixtures/claude-stream-*.ndjson` plus new fixtures for `api_retry`
-  `authentication_failed`, the budget stop and a string-typed `message`; argv builder
+  `Fixtures/claude-stream-*.ndjson` plus new fixtures for `authentication_failed`
+  with and without an `api_retry` line, the budget stop and a string-typed `message`; argv builder
   golden test; process-group kill with a fake child.
 - `internal/provider/*`: each against fixtures (a schema-4 `summaries.db` built in
   the test, `commits.jsonl`, `mutations.jsonl`, a temp tk store written through
@@ -1189,8 +1192,9 @@ a class.
     and the epic's seven-morning criterion begins.
 
 Outside the repo, done by hand and blocking ticket 9: onboard the sending domain in
-Cloudflare, verify the destination address, create the token, store it and the
-Anthropic key in Keychain under the names in §4.2.
+Cloudflare, verify the destination address, create the token, store it in Keychain
+under the name in §4.2, and store a `claude setup-token` token as
+`weft-claude-oauth-token` (§7.4).
 
 ## 16. Seams reserved for phase 2
 
