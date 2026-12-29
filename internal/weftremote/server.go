@@ -135,6 +135,12 @@ type Service struct {
 	hostedTKMu sync.Mutex
 	hostedTK   *tkclient.Client
 	tkMoved    chan struct{}
+	// routes is the route of each request being answered, by its writer, for
+	// an internal error to be recorded under.
+	routes sync.Map
+	// tkWritesPoll is how often the host checks that the tk server accepts its
+	// writes.
+	tkWritesPoll time.Duration
 }
 
 func New(cfg *config.Config, store *ledger.Store, token, home string, logger *log.Logger) (*Service, error) {
@@ -180,7 +186,7 @@ func New(cfg *config.Config, store *ledger.Store, token, home string, logger *lo
 		notebooks: newBookNotebooks(), bookPushes: newBookPushes(), bookPushRetry: 15 * time.Second,
 		binds: map[string]chan struct{}{}, reportWake: make(chan struct{}, 1), reportRetry: time.Minute,
 		reportPull: reportPullInterval, groomWake: make(chan struct{}, 1), groomReasons: map[string]string{},
-		heldReports: map[string]*reportRecord{}, tkMoved: make(chan struct{}, 1),
+		heldReports: map[string]*reportRecord{}, tkMoved: make(chan struct{}, 1), tkWritesPoll: TKWritesInterval,
 	}
 	// Dispatch spawns segments through the supervisor, under the contract the
 	// worker probe found; each settled segment may free the slot and
@@ -231,6 +237,10 @@ func Listen(address string) (net.Listener, error) {
 func (s *Service) Serve(ctx context.Context, listener net.Listener) error {
 	go s.watchCatalog(ctx)
 	go s.followTK(ctx)
+	// The last process's answer is not this one's: the config or the server may
+	// have changed since.
+	s.recordTKWrites("")
+	go s.watchTKWrites(ctx)
 	go s.watchRetention(ctx)
 	go s.pushBooks(ctx)
 	go s.fileReports(ctx)
@@ -262,6 +272,8 @@ func (s *Service) Serve(ctx context.Context, listener net.Listener) error {
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimSuffix(r.URL.Path, "/")
+	s.routes.Store(w, r.Method+" "+path)
+	defer s.routes.Delete(w)
 	version, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
 	// The intake takes the report-only token and nothing else, and it is
 	// refused on every route below (snag report contract §5).
@@ -675,6 +687,7 @@ func (s *Service) writeError(w http.ResponseWriter, status int, code, message st
 
 func (s *Service) internal(w http.ResponseWriter, err error) {
 	s.log.Printf("weft service: %v", err)
+	s.recordInternal(w, err.Error())
 	s.writeError(w, http.StatusInternalServerError, "malformed", "internal service error")
 }
 

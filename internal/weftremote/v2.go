@@ -308,6 +308,7 @@ func (s *Service) v2Error(w http.ResponseWriter, status int, code, message strin
 
 func (s *Service) v2Internal(w http.ResponseWriter, err error) {
 	s.log.Printf("weft service host=%s: %v", s.hostID, err)
+	s.recordInternal(w, err.Error())
 	s.v2Error(w, http.StatusInternalServerError, "malformed", "internal service error on host "+s.hostID)
 }
 

@@ -434,14 +434,19 @@ const maxCloseReason = 123
 // closeReason is reason cut to what a close frame carries, on a UTF-8
 // character boundary; a longer one would send no close frame at all.
 func closeReason(reason string) string {
-	if len(reason) <= maxCloseReason {
-		return reason
+	return cutUTF8(reason, maxCloseReason)
+}
+
+// cutUTF8 is s cut to at most limit bytes, on a UTF-8 character boundary.
+func cutUTF8(s string, limit int) string {
+	if len(s) <= limit {
+		return s
 	}
-	cut := maxCloseReason
-	for cut > 0 && !utf8.RuneStart(reason[cut]) {
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return reason[:cut]
+	return s[:cut]
 }
 
 // readClient applies the client's frames until it detaches, disconnects or

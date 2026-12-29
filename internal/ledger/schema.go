@@ -32,7 +32,8 @@ package ledger
 // (weft-service/v2 §5.8).
 // schemaVersion 18: the Weft clients that connect and the build each last
 // reported (weft-service/v2 §4.4).
-const schemaVersion = 18
+// schemaVersion 19: the internal errors the weft service answered with.
+const schemaVersion = 19
 
 // schemaSQL is the schema-2 DDL: §6 plus weft-remote/v1. IF NOT EXISTS
 // throughout because migrate applies it to a fresh database and to a schema-2
@@ -468,6 +469,13 @@ const weftClientsSQL = `
 CREATE TABLE weft_clients (
   device TEXT PRIMARY KEY, name TEXT, platform TEXT, build TEXT, last_seen TEXT NOT NULL
 );
+`
+
+// weftInternalErrorsSQL is schema 19: weft_internal_errors, each request the
+// weft service could not answer. A row older than WeftInternalErrorWindow is
+// removed by the next one recorded.
+const weftInternalErrorsSQL = `
+CREATE TABLE weft_internal_errors (at TEXT NOT NULL, route TEXT NOT NULL, reason TEXT NOT NULL);
 `
 
 // weftAgentUIDBackfillKey is the schema_meta row the migration to schema 12

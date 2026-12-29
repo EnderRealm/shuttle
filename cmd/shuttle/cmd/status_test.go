@@ -18,6 +18,7 @@ import (
 	"shuttle/internal/ledger"
 	"shuttle/internal/sandbox"
 	"shuttle/internal/schedule"
+	"shuttle/internal/weftremote"
 )
 
 // workerVersionDoc is a weft-worker/v2 version document; its worker_version
@@ -206,7 +207,13 @@ func TestStatusWithoutWeft(t *testing.T) {
 	if err == nil {
 		t.Fatalf("status with an unreadable weft row succeeded:\n%s", out)
 	}
-	assertRows(out)
+	// The weft service's readings are their own, and still print.
+	before, row, found := strings.Cut(out, "weft service\t")
+	if !found {
+		t.Fatalf("status printed no weft service row:\n%s", out)
+	}
+	_, after, _ := strings.Cut(row, "\n")
+	assertRows(before + after)
 }
 
 func TestStatusReportsADaemonThatCannotLoadItsConfig(t *testing.T) {
@@ -248,6 +255,25 @@ func TestStatusReportsADaemonThatCannotLoadItsConfig(t *testing.T) {
 	}
 }
 
+type serviceDoc struct {
+	InternalErrors *struct {
+		WindowHours int `json:"window_hours"`
+		Count       int `json:"count"`
+		Last        *struct {
+			At     string `json:"at"`
+			Route  string `json:"route"`
+			Reason string `json:"reason"`
+		} `json:"last"`
+	} `json:"internal_errors"`
+	InternalErrorsError *string `json:"internal_errors_error"`
+	TKWrites            *struct {
+		Accepted  bool      `json:"accepted"`
+		Reason    *string   `json:"reason"`
+		CheckedAt time.Time `json:"checked_at"`
+	} `json:"tk_writes"`
+	TKWritesError *string `json:"tk_writes_error"`
+}
+
 // statusDoc is the object `shuttle status --json` prints, as a consumer reads
 // it: a pointer is nil where the object holds null.
 type statusDoc struct {
@@ -277,8 +303,9 @@ type statusDoc struct {
 			Capabilities []string
 		}
 	} `json:"weft_worker"`
-	SpendTodayUSD   *float64 `json:"spend_today_usd"`
-	SpendTodayError *string  `json:"spend_today_error"`
+	WeftService     serviceDoc `json:"weft_service"`
+	SpendTodayUSD   *float64   `json:"spend_today_usd"`
+	SpendTodayError *string    `json:"spend_today_error"`
 	OpenIncidents   []struct {
 		ID        int64
 		Agent     string
@@ -721,6 +748,8 @@ func TestStatusJSONUnreadable(t *testing.T) {
 	}
 	if doc.Daemon.Running == nil || *doc.Daemon.Running || doc.Agents != nil || !saysWhy(doc.AgentsError, refused) ||
 		doc.WeftWorker.Hosted != nil || !saysWhy(doc.WeftWorker.HostedError, refused) ||
+		doc.WeftService.InternalErrors != nil || !saysWhy(doc.WeftService.InternalErrorsError, refused) ||
+		doc.WeftService.TKWrites != nil || !saysWhy(doc.WeftService.TKWritesError, refused) ||
 		doc.SpendTodayUSD != nil || !saysWhy(doc.SpendTodayError, refused) {
 		t.Fatalf("refused config = %+v, want its readings null and why", doc)
 	}
@@ -755,8 +784,96 @@ func TestStatusJSONUnreadable(t *testing.T) {
 	const notDB = "not a database"
 	if doc.Agents != nil || !saysWhy(doc.AgentsError, notDB) ||
 		w.Paused != nil || !saysWhy(w.RowError, notDB) || w.Counts != nil || !saysWhy(w.CountsError, notDB) ||
+		doc.WeftService.InternalErrors != nil || !saysWhy(doc.WeftService.InternalErrorsError, notDB) ||
+		doc.WeftService.TKWrites != nil || !saysWhy(doc.WeftService.TKWritesError, notDB) ||
 		doc.SpendTodayUSD != nil || !saysWhy(doc.SpendTodayError, notDB) ||
 		doc.OpenIncidents != nil || !saysWhy(doc.OpenIncidentsError, notDB) {
 		t.Fatalf("unreadable ledger = %+v, want its readings null and why", doc)
 	}
+}
+
+func TestStatusWeftService(t *testing.T) {
+	shuttleEnv(t)
+	tk := filepath.Join(t.TempDir(), "config.yaml")
+	token := filepath.Join(t.TempDir(), "token")
+	const server = "https://tk.invalid"
+	if err := os.WriteFile(tk, []byte("server: "+server+"\nserver_token_file: "+token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, fmt.Sprintf(`{"paths": {"tk_config": %q}, "weft": {"listen": "100.64.0.1:7420", "worker_bin": %q}}`,
+		tk, fakeWorker(t, `exit 64`)))
+	store, err := openLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	service := func() serviceDoc {
+		t.Helper()
+		doc, err := execStatusJSON(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc.WeftService
+	}
+
+	// No check yet: the reading is null beside why, and no errors are a zero.
+	got := service()
+	if got.TKWrites != nil || got.TKWritesError == nil {
+		t.Fatalf("unchecked: %+v", got)
+	}
+	if e := got.InternalErrors; e == nil || e.WindowHours != 24 || e.Count != 0 || e.Last != nil {
+		t.Fatalf("no errors: %+v", e)
+	}
+
+	for _, reason := range []string{"first", "second"} {
+		if err := store.RecordWeftInternalError("GET /v2/queue", reason); err != nil {
+			t.Fatal(err)
+		}
+	}
+	accepted, refused := true, false
+	check := func(accepted *bool, reason string, at time.Time) {
+		t.Helper()
+		stored, err := json.Marshal(weftremote.TKWrites{Server: server, Accepted: accepted, Reason: reason, CheckedAt: at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetWeftTKWrites(string(stored)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(&accepted, "", time.Now())
+	got = service()
+	if w := got.TKWrites; w == nil || !w.Accepted || w.Reason != nil || w.CheckedAt.IsZero() || got.TKWritesError != nil {
+		t.Fatalf("accepted: %+v", got)
+	}
+	check(&refused, "source refused", time.Now())
+	got = service()
+	if e := got.InternalErrors; e == nil || e.Count != 2 || e.Last == nil || e.Last.Route != "GET /v2/queue" || e.Last.Reason != "second" {
+		t.Fatalf("errors: %+v", e)
+	}
+	if w := got.TKWrites; w == nil || w.Accepted || w.Reason == nil || *w.Reason != "source refused" {
+		t.Fatalf("refused: %+v", got)
+	}
+
+	if out, err := execStdout(t, "status"); err != nil ||
+		!strings.Contains(out, "2 internal errors in 24h, last ") || !strings.Contains(out, "tk writes refused: source refused") {
+		t.Fatalf("status = %v\n%s", err, out)
+	}
+
+	unread := func(why string) {
+		t.Helper()
+		if got := service(); got.TKWrites != nil || !saysWhy(got.TKWritesError, why) || got.InternalErrors == nil {
+			t.Fatalf("unread: %+v, want tk_writes null and %q", got, why)
+		}
+	}
+	check(nil, "tk server is unreachable", time.Now())
+	unread("tk server is unreachable")
+	check(&accepted, "", time.Now().Add(-time.Hour))
+	unread("has not checked")
+	check(&accepted, "", time.Now())
+	if err := os.WriteFile(tk, []byte("server: tk.invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unread("not an http(s) URL")
 }

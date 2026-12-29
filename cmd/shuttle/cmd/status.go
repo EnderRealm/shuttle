@@ -15,6 +15,7 @@ import (
 	"shuttle/internal/config"
 	"shuttle/internal/launchd"
 	"shuttle/internal/ledger"
+	"shuttle/internal/provider/tkconfig"
 	"shuttle/internal/schedule"
 	"shuttle/internal/weftremote"
 )
@@ -85,6 +86,7 @@ var statusSections = []struct {
 	{(*statusReport).readDaemon, (*statusReport).printDaemon},
 	{(*statusReport).readAgents, (*statusReport).printAgents},
 	{(*statusReport).readWeft, (*statusReport).printWeft},
+	{(*statusReport).readWeftService, (*statusReport).printWeftService},
 	{(*statusReport).readSpend, (*statusReport).printSpend},
 	{(*statusReport).readIncidents, (*statusReport).printIncidents},
 }
@@ -97,6 +99,7 @@ type statusReport struct {
 	Agents             []agentStatus    `json:"agents"`
 	AgentsError        readError        `json:"agents_error"`
 	WeftWorker         weftStatus       `json:"weft_worker"`
+	WeftService        serviceStatus    `json:"weft_service"`
 	SpendTodayUSD      nullFloat        `json:"spend_today_usd"`
 	SpendTodayError    readError        `json:"spend_today_error"`
 	OpenIncidents      []incidentStatus `json:"open_incidents"`
@@ -175,6 +178,35 @@ type probeStatus struct {
 	Version      nullString `json:"version"`
 	Contracts    []string   `json:"contracts"`
 	Capabilities []string   `json:"capabilities"`
+}
+
+// serviceStatus is the weft service: the requests it answered with an internal
+// error, and the daemon's last check that the tk server accepts its writes.
+// Both are read only where the host is hosted, and TKWrites is null with no
+// error where tk's config names no server.
+type serviceStatus struct {
+	InternalErrors      *internalErrorStatus `json:"internal_errors"`
+	InternalErrorsError readError            `json:"internal_errors_error"`
+	TKWrites            *tkWritesStatus      `json:"tk_writes"`
+	TKWritesError       readError            `json:"tk_writes_error"`
+}
+
+type internalErrorStatus struct {
+	WindowHours int                `json:"window_hours"`
+	Count       int                `json:"count"`
+	Last        *lastInternalError `json:"last"`
+}
+
+type lastInternalError struct {
+	At     string `json:"at"`
+	Route  string `json:"route"`
+	Reason string `json:"reason"`
+}
+
+type tkWritesStatus struct {
+	Accepted  bool       `json:"accepted"`
+	Reason    nullString `json:"reason"`
+	CheckedAt time.Time  `json:"checked_at"`
 }
 
 // incidentStatus carries the ledger's first_seen and last_seen as stored: the
@@ -405,6 +437,83 @@ func (r *statusReport) printWeft() {
 	}
 	fmt.Printf("%s\trunning %d waiting %d cap %d\t%s\t%s\n",
 		ledger.WeftAgent, w.Counts.Running, w.Counts.Waiting, w.Counts.Capacity, paused, worker)
+}
+
+// readWeftService reads what the daemon recorded of the weft service in the
+// ledger, so it answers with the daemon down.
+func (r *statusReport) readWeftService() error {
+	w := &r.WeftService
+	if err := r.WeftWorker.HostedError; err.error != nil {
+		w.InternalErrorsError, w.TKWritesError = err, err
+		return nil
+	}
+	if !*r.WeftWorker.Hosted {
+		return nil
+	}
+	if r.storeErr != nil {
+		w.InternalErrorsError, w.TKWritesError = readError{r.storeErr}, readError{r.storeErr}
+		r.failed = true
+		return nil
+	}
+	count, last, err := r.store.WeftInternalErrors()
+	if err != nil {
+		w.InternalErrorsError = readError{err}
+		r.failed = true
+	} else {
+		w.InternalErrors = &internalErrorStatus{WindowHours: int(ledger.WeftInternalErrorWindow.Hours()), Count: count}
+		if last != nil {
+			w.InternalErrors.Last = &lastInternalError{At: last.At, Route: last.Route, Reason: last.Reason}
+		}
+	}
+	check, err := readTKWrites(r.store)
+	if err != nil {
+		w.TKWritesError = readError{err}
+	} else if check != nil {
+		w.TKWrites = &tkWritesStatus{Accepted: *check.Accepted, CheckedAt: check.CheckedAt}
+		w.TKWrites.Reason.String, w.TKWrites.Reason.Valid = check.Reason, check.Reason != ""
+	}
+	return nil
+}
+
+// readTKWrites is the daemon's check of the tk server tk's config names now,
+// nil with no error where it names none.
+func readTKWrites(store *ledger.Store) (*weftremote.TKWrites, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
+	tk, err := tkconfig.Load(cfg.Paths.TKConfig)
+	if err != nil || !tk.Hosted() {
+		return nil, err
+	}
+	return weftremote.ReadTKWrites(store, tk.Server)
+}
+
+func (r *statusReport) printWeftService() {
+	w := r.WeftService
+	if r.WeftWorker.Hosted == nil || !*r.WeftWorker.Hosted {
+		return
+	}
+	errorsRow := ""
+	switch e := w.InternalErrors; {
+	case w.InternalErrorsError.error != nil:
+		errorsRow = "internal errors unknown: " + escapeControl(w.InternalErrorsError.Error())
+	default:
+		errorsRow = fmt.Sprintf("%d internal errors in %dh", e.Count, e.WindowHours)
+		if e.Last != nil {
+			errorsRow += fmt.Sprintf(", last %s %s: %s", escapeControl(e.Last.At), escapeControl(e.Last.Route), escapeControl(e.Last.Reason))
+		}
+	}
+	writes := "no tk server"
+	switch {
+	case w.TKWritesError.error != nil:
+		writes = "tk writes unknown: " + escapeControl(w.TKWritesError.Error())
+	case w.TKWrites != nil && w.TKWrites.Accepted:
+		writes = "tk writes accepted"
+	case w.TKWrites != nil:
+		writes = "tk writes refused: " + escapeControl(w.TKWrites.Reason.String)
+	}
+	fmt.Printf("weft service\t%s\t%s\n", errorsRow, writes)
 }
 
 // readSpend sums the window the daily limits use: midnight in the configured

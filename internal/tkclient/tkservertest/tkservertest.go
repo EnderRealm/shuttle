@@ -156,6 +156,21 @@ func (s *Server) Run() {
 	}
 }
 
+// Undelegate restarts the server on a clients file that does not mark
+// shuttle's client a delegate.
+func (s *Server) Undelegate() {
+	s.t.Helper()
+	clients, err := os.ReadFile(s.clients)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.Stop()
+	if err := os.WriteFile(s.clients, []byte(strings.Replace(string(clients), "    delegate: true\n", "", 1)), 0o600); err != nil {
+		s.t.Fatal(err)
+	}
+	s.Run()
+}
+
 // Stop ends the server and every connection through the front; until Run the
 // front answers 502.
 func (s *Server) Stop() {

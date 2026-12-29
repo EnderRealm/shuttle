@@ -567,6 +567,7 @@ func (s *Service) catalogError(w http.ResponseWriter, err error) {
 	// this service's internal-error answer, and the message names every file
 	// and namespace tk could not read.
 	s.log.Printf("weft catalog host=%s: refused: %v", s.hostID, err)
+	s.recordInternal(w, err.Error())
 	s.v2Error(w, http.StatusInternalServerError, "malformed",
 		"host "+s.hostID+" refuses to serve a partial catalog: "+err.Error())
 }

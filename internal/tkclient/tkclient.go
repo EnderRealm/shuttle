@@ -35,6 +35,8 @@ const (
 	kindPreconditionConflict   = "precondition_conflict"
 	kindActionConflict         = "action_conflict"
 	kindTransitionNotPermitted = "transition_not_permitted"
+	kindNotFound               = "not_found"
+	kindRefused                = "refused"
 )
 
 // Error is a refusal the server answered. Kind is the published kind, or ""

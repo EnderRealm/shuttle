@@ -437,6 +437,17 @@ clients is below its `min_client_build`, and keeps the release it is waiting to 
 client build and worker version that needs, as JSON in the `waiting_release` row of `weft_settings`
 ([`releasing.md`](releasing.md)).
 
+`weft_internal_errors` (schema 19) is each request the weft service answered with an internal
+error: its time, route and reason. Rows are kept for 24 hours, across daemon restarts. The route
+and the reason are each recorded as one line of at most 512 bytes. A `bind_failed` is not one: it is
+also a 500, but a refusal that gives the client the host's reason.
+
+The daemon checks at its start, and every five minutes after, that a hosted tk server accepts
+the service's writes, and keeps the answer in `weft_settings`, its reason bounded the same way.
+The check is a `ticket_edit`, with the source a real write carries, of a ticket id that cannot
+exist: the server refuses a source it does not admit before it looks for the ticket, so nothing is
+changed either way. An answer more than fifteen minutes old is not reported.
+
 ### 6.1 Run state machine
 
 `claimed → running → completed | failed`, plus `unknown` (daemon restart) and
@@ -1082,6 +1093,9 @@ that could not be taken is null beside an error field saying why (`agents_error`
 also set when only some definitions loaded), an unpriced cost is null without one,
 and the object is printed whole whatever failed. The exit status is the rows': a
 worker probe that answers with a failure is the worker's state, not the command's.
+Where the host is hosted, `weft_service` carries the internal errors of the last 24 hours and
+whether the tk server accepts writes (§6); `tk_writes` is null with no error where tk's config
+names no server, and a refusal or an unread check does not change the exit status.
 
 ## 13. Install
 
