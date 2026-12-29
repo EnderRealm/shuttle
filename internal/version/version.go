@@ -13,6 +13,11 @@ import (
 // release builds. Empty/unset stays "dev".
 var Current = "dev"
 
+// MinClientBuild is the oldest Weft client build this one serves, the
+// min_client_build its release's manifest carries, set by ldflags on release
+// builds. A dev build knows none and leaves it empty.
+var MinClientBuild string
+
 // String returns the human-facing version: the release semver when set,
 // otherwise a VCS-stamped dev string (dev (<sha7>[, dirty])).
 func String() string {

@@ -2,6 +2,7 @@ package updater
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -96,7 +97,7 @@ func New(bin string, out io.Writer) (*Updater, error) {
 	}
 	return &Updater{
 		Home: home, Bin: bin, Current: version.Current,
-		Source: githubSource{}, Services: launchdServices{}, WorkerVersion: probeWorker,
+		Source: githubSource{}, Services: launchdServices{}, WorkerVersion: ProbeWorker,
 		Log:      log.New(out, "", log.LstdFlags),
 		Interval: intervalFromEnv(), DrainBound: defaultDrainBound, DrainPoll: defaultDrainPoll,
 		DrainBackoff: defaultDrainBackoff, ConfirmBound: defaultConfirmBound, ConfirmPoll: defaultConfirmPoll,
@@ -171,7 +172,7 @@ func (u *Updater) cycle(ctx context.Context) error {
 	}
 	if !want {
 		u.Log.Printf("up to date: running %s, latest %s", u.Current, release.Tag)
-		return nil
+		return u.store.ClearWaitingRelease()
 	}
 	if release.Tag == u.failed {
 		u.Log.Printf("skipping %s: it fell back after its install, and only a newer release or an updater restart tries again", release.Tag)
@@ -179,15 +180,32 @@ func (u *Updater) cycle(ctx context.Context) error {
 	}
 	u.Log.Printf("update available: %s to %s", version.String(), release.Tag)
 
-	// Ahead of the download, which each poll would otherwise repeat for as
-	// long as the terminal or the pause stands.
+	needs, sums, err := u.declared(ctx, release)
+	if err != nil {
+		return fmt.Errorf("refused %s: %w", release.Tag, err)
+	}
+	// Whatever holds or refuses it from here, `shuttle clients` can say what it
+	// is waiting on.
+	if err := u.store.RecordWaitingRelease(ledger.WaitingRelease{
+		Release: release.Tag, MinClientBuild: needs.Client, MinWorkerVersion: needs.Worker,
+	}); err != nil {
+		return fmt.Errorf("record %s as waiting: %w", release.Tag, err)
+	}
+	// Ahead of the tarball, which each poll would otherwise download again for
+	// as long as the client, the terminal or the pause stands.
+	if skip, err := u.heldByClients(release.Tag, needs.Client); skip != "" || err != nil {
+		if err == nil {
+			u.Log.Printf("skipping this poll: %s", skip)
+		}
+		return err
+	}
 	if skip, err := u.held(); skip != "" || err != nil {
 		if err == nil {
 			u.Log.Printf("skipping this poll: %s", skip)
 		}
 		return err
 	}
-	s, err := u.prepare(ctx, release)
+	s, err := u.prepare(ctx, release, sums, needs)
 	if err != nil {
 		return fmt.Errorf("refused %s: %w", release.Tag, err)
 	}
@@ -198,6 +216,14 @@ func (u *Updater) cycle(ctx context.Context) error {
 	}
 	u.Log.Printf("step 1: %s verified and staged, the daemon reports %q", release.Tag, baseline)
 
+	// Again, because an old client can connect for the first time while the
+	// tarball downloads, and dispatch must not pause for a release it holds.
+	if skip, err := u.heldByClients(release.Tag, needs.Client); skip != "" || err != nil {
+		if err == nil {
+			u.Log.Printf("skipping this poll: %s", skip)
+		}
+		return err
+	}
 	claimed, reason, err := u.store.ClaimUpdatePause()
 	if err != nil {
 		return fmt.Errorf("pause %s: %w", ledger.WeftAgent, err)
@@ -231,6 +257,40 @@ func (u *Updater) held() (string, error) {
 		return "a restart would kill open terminals: " + strings.Join(work.Terminals, ", "), nil
 	}
 	return "", nil
+}
+
+// heldByClients logs each known client that a release needing minimum would
+// lock out, one of unknown build among them, and says what the release waits
+// for, "" where nothing holds it. Every caller ends its attempt on a hold, so
+// an attempt logs each client once.
+func (u *Updater) heldByClients(tag string, minimum *int64) (string, error) {
+	if minimum == nil {
+		return "", nil
+	}
+	clients, err := u.store.WeftClients()
+	if err != nil {
+		return "", err
+	}
+	holding := false
+	for _, c := range clients {
+		if ClientMeets(c.Build, *minimum) {
+			continue
+		}
+		holding = true
+		u.Log.Printf("%s is held by client %q (%s): build %s, needs %d or newer",
+			tag, orUnknown(c.Name), c.Device, orUnknown(c.Build), *minimum)
+	}
+	if !holding {
+		return "", nil
+	}
+	return tag + " waits until each client above has updated or been forgotten", nil
+}
+
+func orUnknown(v sql.NullString) string {
+	if !v.Valid {
+		return "unknown"
+	}
+	return v.String
 }
 
 // Lock takes the host's one updater lock under the state root home, held is
@@ -300,36 +360,66 @@ func (u *Updater) recoverStale() {
 	}
 }
 
-// prepare is every check that can refuse a release, all before dispatch is
-// touched. A refusal is retried at the next poll, which disturbs nothing.
-func (u *Updater) prepare(ctx context.Context, r Release) (*staged, error) {
-	tarballName := assetName(r.Tag)
-	assets := map[string][]byte{}
-	for _, name := range []string{tarballName, checksumsAsset, manifestAsset} {
-		url, ok := r.Assets[name]
-		if !ok {
-			return nil, fmt.Errorf("release has no asset %s", name)
-		}
-		data, err := u.Source.Download(ctx, url)
-		if err != nil {
-			return nil, fmt.Errorf("download %s: %w", name, err)
-		}
-		u.Log.Printf("downloaded %s, %d bytes", name, len(data))
-		assets[name] = data
+func (u *Updater) download(ctx context.Context, r Release, name string) ([]byte, error) {
+	url, ok := r.Assets[name]
+	if !ok {
+		return nil, fmt.Errorf("release has no asset %s", name)
 	}
-	for _, name := range []string{tarballName, manifestAsset} {
-		if err := verifyChecksum(assets[name], assets[checksumsAsset], name); err != nil {
-			return nil, err
-		}
+	data, err := u.Source.Download(ctx, url)
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", name, err)
 	}
-	if err := checkWorker(assets[manifestAsset], u.WorkerVersion); err != nil {
+	u.Log.Printf("downloaded %s, %d bytes", name, len(data))
+	return data, nil
+}
+
+// declared reads what r needs of the host from its manifest, held to
+// checksums.txt, which it returns for the tarball.
+func (u *Updater) declared(ctx context.Context, r Release) (needs Minimums, sums []byte, err error) {
+	if sums, err = u.download(ctx, r, checksumsAsset); err != nil {
+		return needs, nil, err
+	}
+	data, err := u.download(ctx, r, manifestAsset)
+	if err != nil {
+		return needs, nil, err
+	}
+	if err := verifyChecksum(data, sums, manifestAsset); err != nil {
+		return needs, nil, err
+	}
+	needs, err = ParseManifest(data)
+	return needs, sums, err
+}
+
+// prepare is every remaining check that can refuse a release, all before
+// dispatch is touched. A refusal is retried at the next poll, which disturbs
+// nothing. A worker that cannot be read is one: a host that cannot show it
+// meets the minimum must not risk failing to.
+func (u *Updater) prepare(ctx context.Context, r Release, sums []byte, needs Minimums) (*staged, error) {
+	worker, err := u.WorkerVersion()
+	if err != nil {
+		return nil, fmt.Errorf("probe weft.worker_bin: %w", err)
+	}
+	if err := CheckWorker(worker, needs.Worker); err != nil {
 		return nil, err
 	}
-	binary, err := extractBinary(assets[tarballName])
+	name := assetName(r.Tag)
+	tarball, err := u.download(ctx, r, name)
 	if err != nil {
 		return nil, err
 	}
-	return stage(ctx, binary, u.Bin, r.Tag)
+	if err := verifyChecksum(tarball, sums, name); err != nil {
+		return nil, err
+	}
+	binary, err := extractBinary(tarball)
+	if err != nil {
+		return nil, err
+	}
+	s, err := stage(ctx, binary, u.Bin, r.Tag)
+	if err != nil {
+		return nil, err
+	}
+	s.minClient = needs.Client
+	return s, nil
 }
 
 // apply is design steps 3 to 8, under the pause. Until the install, ending
@@ -337,13 +427,13 @@ func (u *Updater) prepare(ctx context.Context, r Release) (*staged, error) {
 // build or restores the old one, ignoring cancellation: a SIGTERM here must
 // not leave a half-changed host.
 func (u *Updater) apply(ctx context.Context, s *staged, baseline string) error {
-	if err := u.drain(ctx); err != nil {
+	if err := u.drain(ctx, s); err != nil {
 		return err
 	}
 	beforeBarrier()
 	// Ahead of the backup, so a restored ledger comes back with the barrier
-	// up. From here the update runs to its end: nothing starts, and neither
-	// a resume nor a pause abandons it.
+	// up. From here nothing starts, neither a resume nor a pause abandons the
+	// update, and only a late client stops it short of the install.
 	if err := u.store.ArmRestartBarrier(restartLease); err != nil {
 		return err
 	}
@@ -360,6 +450,12 @@ func (u *Updater) apply(ctx context.Context, s *staged, baseline string) error {
 		return err
 	}
 	beforeInstall()
+	// Once more, for an old client that connected since the drain ended.
+	if held, err := u.heldByClients(s.tag, s.minClient); err != nil {
+		return err
+	} else if held != "" {
+		return errors.New(held)
+	}
 	if err := u.install(s); err != nil {
 		return fmt.Errorf("install: %w", err)
 	}
@@ -375,6 +471,9 @@ func (u *Updater) apply(ctx context.Context, s *staged, baseline string) error {
 	// must not repeat the update, rotating out its backup and .previous.
 	u.Current = s.tag
 	u.lift()
+	if err := u.store.ClearWaitingRelease(); err != nil {
+		u.Log.Printf("clear the waiting release: %v", err)
+	}
 	u.Log.Printf("step 8: update to %s complete", s.tag)
 	if err := u.Services.RestartSelf(u.Bin); err != nil {
 		return fmt.Errorf("restart the updater under %s: %w", s.tag, err)
@@ -393,8 +492,9 @@ var (
 // drain waits for what a restart would kill to end by itself. It only reads:
 // nothing here signals a process. Running work ends on its own and gets the
 // bound; a terminal opened during the drain will not, so it ends the attempt
-// at once rather than holding the queue.
-func (u *Updater) drain(ctx context.Context) error {
+// at once rather than holding the queue, as does a client that s would lock
+// out and that connected during it.
+func (u *Updater) drain(ctx context.Context, s *staged) error {
 	deadline := time.Now().Add(u.DrainBound)
 	reported := ""
 	for {
@@ -407,6 +507,11 @@ func (u *Updater) drain(ctx context.Context) error {
 		}
 		if len(work.Terminals) > 0 {
 			return fmt.Errorf("a restart would kill open terminals: %s", strings.Join(work.Terminals, ", "))
+		}
+		if held, err := u.heldByClients(s.tag, s.minClient); err != nil {
+			return err
+		} else if held != "" {
+			return errors.New(held)
 		}
 		if len(work.Runs) == 0 {
 			return nil

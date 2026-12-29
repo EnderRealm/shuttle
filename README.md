@@ -76,7 +76,8 @@ go vet ./...
 `make dev` builds `./shuttle`. `make install` builds the binary into
 `~/.local/bin`; run `shuttle install daemon` separately to install the service.
 Once the updater runs, that binary is a dev build and the next poll replaces it
-with the latest release ([docs/releasing.md](docs/releasing.md)).
+with the latest release, unless something holds that release
+([docs/releasing.md](docs/releasing.md)).
 The daemon environment is persisted to `~/.shuttle/daemon-env` and contains
 only `SHUTTLE_HOME`, `SHUTTLE_AGENTS_DIR`, and the baked `PATH`; credentials
 remain in Keychain. Default tests exercise local fixtures, temporary stores, and
@@ -353,7 +354,8 @@ in the agent's trigger timezone; the report covers the preceding day. See the
 
 `status --json` prints the status as one JSON object for another program to read.
 `clients` lists the Weft apps that connect to this host and the build each runs, with
-`--json` as well; `clients forget DEVICE` removes a retired one.
+`--json` as well, which adds whether each client and the `weft-worker` meet what this
+build and a waiting release need; `clients forget DEVICE` removes a retired one.
 Replace `RUN_ID` with a row printed by `runs`. These commands inspect the ledger
 at `<state-root>/runs.db`; they do not list dry runs. Dry-run failures name the
 provider, and its partially written run directory contains the inputs gathered

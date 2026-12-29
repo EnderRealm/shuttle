@@ -1,6 +1,7 @@
 package version
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,6 +50,7 @@ func TestVersionReportsRelease(t *testing.T) {
 
 	const release = "v1.2.3"
 	ldflags := regexp.MustCompile(`\{\{\s*\.Tag\s*\}\}`).ReplaceAllString(strings.Join(build.LDFlags, " "), release)
+	ldflags = regexp.MustCompile(`\{\{\s*\.Env\.MIN_CLIENT_BUILD\s*\}\}`).ReplaceAllString(ldflags, "200")
 	bin := filepath.Join(t.TempDir(), "shuttle")
 	cmd := exec.Command("go", "build", "-tags", strings.Join(build.Tags, ","), "-ldflags", ldflags, "-o", bin, "./"+filepath.Clean(build.Main))
 	cmd.Dir = repoRoot
@@ -64,6 +66,25 @@ func TestVersionReportsRelease(t *testing.T) {
 		if got := strings.TrimSpace(string(out)); !strings.HasSuffix(got, release) || strings.Contains(got, "dev") {
 			t.Fatalf("%v printed %q, want %s", args, got, release)
 		}
+	}
+
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"weft":{"worker_bin":"/nonexistent/weft-worker"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clients := exec.Command(bin, "clients", "--json")
+	clients.Env = append(os.Environ(), "SHUTTLE_HOME="+home)
+	out, err := clients.Output()
+	if err != nil {
+		t.Fatalf("clients --json: %v", err)
+	}
+	var report struct {
+		Host struct {
+			MinClientBuild int64 `json:"min_client_build"`
+		} `json:"host"`
+	}
+	if err := json.Unmarshal(out, &report); err != nil || report.Host.MinClientBuild != 200 {
+		t.Fatalf("clients --json = %s/%v, want the stamped minimum client build", out, err)
 	}
 
 	workflow, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "release.yml"))

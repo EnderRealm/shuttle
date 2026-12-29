@@ -17,7 +17,10 @@ builds:
     tags:
       - release
     ldflags:
-      - -s -w -X shuttle/internal/version.Current={{ .Tag }}
+      - >-
+        -s -w
+        -X shuttle/internal/version.Current={{ .Tag }}
+        -X shuttle/internal/version.MinClientBuild={{ .Env.MIN_CLIENT_BUILD }}
     hooks:
       post:
         - cmd: sh scripts/verify-release-binary.sh "{{ .Path }}" "{{ .Tag }}"
@@ -31,11 +34,11 @@ archives:
 checksum:
   name_template: checksums.txt
   extra_files:
-    - glob: ./release/manifest.json
+    - glob: ./release/generated/manifest.json
 
 release:
   extra_files:
-    - glob: ./release/manifest.json
+    - glob: ./release/generated/manifest.json
 
 changelog:
   use: github-native

@@ -62,7 +62,9 @@ Hosted weft:
   clients [--json]             Each Weft client's name, platform, build and when
                                  it was last seen, to the minute, and the
                                  device id 'forget' takes; --json prints them
-                                 as one JSON object
+                                 as one JSON object, with whether each, and the
+                                 weft-worker, meets this build's minimum and a
+                                 waiting release's
   clients forget <device>      Remove a retired device; one still in use is
                                  listed again by its next request
   worker-check <worker-bin> <fixtures>...

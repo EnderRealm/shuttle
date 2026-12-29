@@ -187,8 +187,8 @@ func (launchdServices) RestartSelf(bin string) error {
 	return cmd.Start()
 }
 
-// probeWorker is what weft.worker_bin says it is, by the daemon's own probe.
-func probeWorker() (string, error) {
+// ProbeWorker is what weft.worker_bin says it is, by the daemon's own probe.
+func ProbeWorker() (string, error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return "", err

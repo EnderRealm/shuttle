@@ -432,7 +432,10 @@ by device id. An app from before those headers is recognised by its User-Agent a
 `<platform>@<ip>` until an updated one connects from that address; any other caller without a
 device id is not recorded. A request writes only when a field changed or the stored last-seen is a
 minute old, so last-seen trails the client's last request by up to that, and an idle client that
-holds only an event stream makes no request at all.
+holds only an event stream makes no request at all. The updater holds a release while one of these
+clients is below its `min_client_build`, and keeps the release it is waiting to install, with the
+client build and worker version that needs, as JSON in the `waiting_release` row of `weft_settings`
+([`releasing.md`](releasing.md)).
 
 ### 6.1 Run state machine
 
@@ -1063,7 +1066,7 @@ shuttle pause <agent> | resume <agent>
 shuttle prune --older 30d
 shuttle install daemon | uninstall  launchd (§13)
 shuttle state export                copy the run state to export.destination (§4.2)
-shuttle clients [--json]            each Weft client's name, platform, build, last-seen time and device id
+shuttle clients [--json]            each Weft client's name, platform, build, last-seen time and device id; --json adds whether each, and weft-worker, meets this build's and a waiting release's minimum
 shuttle clients forget <device>     remove a retired device; one still in use is listed again
 shuttle worker-check <worker-bin> <fixtures>...  whether this shuttle reads a weft-worker build (docs/releasing.md)
 shuttle version

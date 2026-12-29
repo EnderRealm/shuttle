@@ -81,7 +81,9 @@ type fakeSource struct {
 	tag       string
 	assets    map[string][]byte
 	latestErr error
-	downloads int
+	downloads []string
+	// onDownload runs before an asset is served.
+	onDownload func(name string)
 }
 
 func (f *fakeSource) Latest(context.Context) (Release, error) {
@@ -100,8 +102,12 @@ func (f *fakeSource) Latest(context.Context) (Release, error) {
 func (f *fakeSource) Download(_ context.Context, url string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.downloads++
-	data, ok := f.assets[strings.TrimPrefix(url, "mem://")]
+	name := strings.TrimPrefix(url, "mem://")
+	f.downloads = append(f.downloads, name)
+	if f.onDownload != nil {
+		f.onDownload(name)
+	}
+	data, ok := f.assets[name]
 	if !ok {
 		return nil, fmt.Errorf("no asset at %s", url)
 	}
@@ -346,6 +352,14 @@ func (h *host) wantUndisturbed() {
 	}
 	if got := h.daemon.restarted(); len(got) != 0 {
 		h.t.Fatalf("daemon restarted: %v", got)
+	}
+}
+
+// wantNoTarball fails if a poll downloaded a release it could not install.
+func (h *host) wantNoTarball() {
+	h.t.Helper()
+	if slices.Contains(h.source.downloads, assetName(newTag)) {
+		h.t.Fatalf("downloaded %v for a release it could not install", h.source.downloads)
 	}
 }
 
@@ -725,9 +739,7 @@ func TestUpdaterDrainsBeforeInstall(t *testing.T) {
 		h.wantOldBinary()
 		h.wantUndisturbed()
 		h.wantLog(id)
-		if h.source.downloads != 0 {
-			t.Fatalf("downloaded %d assets for a release it could not install", h.source.downloads)
-		}
+		h.wantNoTarball()
 	})
 
 	t.Run("a terminal opened during the drain ends the attempt at once", func(t *testing.T) {
@@ -1239,6 +1251,9 @@ func TestUpdaterRefusesBeforePausing(t *testing.T) {
 		{name: "a worker that will not probe", worker: func() (string, error) { return "", errors.New("exited 64") }, want: "exited 64"},
 		{name: "a worker with no semver", worker: func() (string, error) { return "weft-worker dev", nil }, want: "no semver"},
 		{name: "a manifest with no minimum", manifest: `{}`, want: "min_worker_version"},
+		{name: "a minimum client build that is a string", manifest: `{"min_worker_version":"0.2.0","min_client_build":"200"}`, want: "min_client_build"},
+		{name: "a minimum client build of null", manifest: `{"min_worker_version":"0.2.0","min_client_build":null}`, want: "min_client_build"},
+		{name: "a minimum client build of zero", manifest: `{"min_worker_version":"0.2.0","min_client_build":0}`, want: "min_client_build"},
 		{name: "a manifest that is not JSON", manifest: `not json`, want: manifestAsset},
 		{name: "a binary stamped with another version", want: "not release",
 			tarball: func(t *testing.T) []byte { return archive(t, tarEntry{binaryName, versionScript("v9.9.9")}) }},
@@ -1555,7 +1570,7 @@ func TestReleaseManifestParses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := parseManifest(data); err != nil {
+	if _, err := ParseManifest(data); err != nil {
 		t.Fatal(err)
 	}
 }

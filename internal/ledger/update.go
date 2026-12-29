@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,10 @@ import (
 // restartBarrierKey is the weft_settings row of the restart barrier. Its value
 // is the Unix second the barrier lapses at.
 const restartBarrierKey = "restart_barrier_until"
+
+// waitingReleaseKey is the weft_settings row of the release waiting to install.
+// Its value is a WaitingRelease in JSON.
+const waitingReleaseKey = "waiting_release"
 
 // ErrRestarting refuses a claim under the restart barrier. Nothing was written,
 // so a scheduled slot stays due and the next tick after the barrier claims it.
@@ -150,6 +155,49 @@ func (s *Store) restartBarrier(q querier) (bool, error) {
 	err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM weft_settings WHERE key=? AND CAST(value AS INTEGER)>?)`,
 		restartBarrierKey, s.now().Unix()).Scan(&held)
 	return held, err
+}
+
+// WaitingRelease is a release the updater wants and has not installed, with the
+// oldest client and worker it runs with. MinClientBuild is nil where the
+// release names none.
+type WaitingRelease struct {
+	Release          string `json:"release"`
+	MinClientBuild   *int64 `json:"min_client_build"`
+	MinWorkerVersion string `json:"min_worker_version"`
+}
+
+// RecordWaitingRelease puts r in place of any release recorded before it.
+func (s *Store) RecordWaitingRelease(r WaitingRelease) error {
+	value, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO weft_settings(key,value) VALUES(?,?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, waitingReleaseKey, string(value))
+	return err
+}
+
+// ClearWaitingRelease records that no release is waiting.
+func (s *Store) ClearWaitingRelease() error {
+	_, err := s.db.Exec(`DELETE FROM weft_settings WHERE key=?`, waitingReleaseKey)
+	return err
+}
+
+// WaitingRelease is the release recorded as waiting, nil for none.
+func (s *Store) WaitingRelease() (*WaitingRelease, error) {
+	var value string
+	err := s.db.QueryRow(`SELECT value FROM weft_settings WHERE key=?`, waitingReleaseKey).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r WaitingRelease
+	if err := json.Unmarshal([]byte(value), &r); err != nil {
+		return nil, fmt.Errorf("%s: %w", waitingReleaseKey, err)
+	}
+	return &r, nil
 }
 
 // RestartWork is what a daemon restart would kill, each named for the log.

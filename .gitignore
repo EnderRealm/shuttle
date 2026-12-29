@@ -21,3 +21,6 @@ Thumbs.db
 
 # GoReleaser output
 /dist/
+
+# The manifest a release publishes (scripts/release-manifest.sh)
+/release/generated/

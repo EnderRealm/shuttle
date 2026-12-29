@@ -14,27 +14,37 @@ weft's `docs/service-v2` fixtures and warp's `tests/fixtures/book-v1`, so the jo
 and warp out beside shuttle, each at its default-branch HEAD as of the tag build; a local run
 reads the HEAD of the local weft and warp checkouts instead, whatever those have checked out.
 There is no pin. weft and warp are private, so those checkouts take the `WEFT_READ_TOKEN`
-secret, a read-only credential on `EnderRealm/weft` and `EnderRealm/warp`. Then it runs
-`goreleaser release --clean`, which:
+secret, a read-only credential on `EnderRealm/weft` and `EnderRealm/warp`.
+
+Then `scripts/release-manifest.sh` writes the manifest the release publishes: the tracked
+`release/manifest.json` with `min_client_build` added, the commit count of the weft checkout the
+tests ran against. It goes to `release/generated/manifest.json`, which git ignores, because
+GoReleaser refuses a dirty tree. The script refuses a shallow weft checkout, whose count would be
+wrong, so the job checks weft out with its whole history. The same count reaches the build as
+`MIN_CLIENT_BUILD`. Last, the job runs `goreleaser release --clean`, which:
 
 1. Builds `shuttle` for darwin/arm64 with `CGO_ENABLED=1`. The tag drives `shuttle
    version`, and `host_build` on `/v2/service`, through `-X
-   shuttle/internal/version.Current={{ .Tag }}`.
+   shuttle/internal/version.Current={{ .Tag }}`, and `MIN_CLIENT_BUILD` is stamped beside it
+   as `version.MinClientBuild`. Without that variable the build fails.
 2. Checks the built binary with `scripts/verify-release-binary.sh`, before anything is
    archived.
 3. Builds `shuttle_<version>_darwin_arm64.tar.gz`, and a `checksums.txt` covering it and
-   `release/manifest.json`.
+   `release/generated/manifest.json`. Without that file the release fails.
 4. Publishes a GitHub Release with those assets and a GitHub-native changelog.
 
 The workflow can also be dispatched by hand (`gh workflow run release.yml --ref main`). A
-dispatched run on a branch checks out and runs the tests, and skips GoReleaser, which runs only
-on a `v*` tag: it is how to check the suite on the release runner without publishing.
+dispatched run on a branch checks out, runs the tests and generates the manifest, and skips
+GoReleaser, which runs only on a `v*` tag: it is how to check both on the release runner without
+publishing.
 
 Config lives in [`.goreleaser.yml`](../.goreleaser.yml). Validate a change locally before
 pushing a tag:
 
 ```sh
 goreleaser check
+MIN_CLIENT_BUILD=$(sh scripts/release-manifest.sh ../weft)
+export MIN_CLIENT_BUILD
 goreleaser release --snapshot --clean --skip=publish   # full dry-run into ./dist
 ```
 
@@ -62,20 +72,71 @@ binary refuses. The workflow needs two secrets: the built-in `GITHUB_TOKEN` and
 
 ## The release's compatibility rule
 
-`release/manifest.json` is what a release says it needs of the host. Set it in the commit you
-tag.
+The published `manifest.json` is what a release says it needs of the host.
 
-- **`min_worker_version`** is the oldest `weft-worker` the release runs against. The updater
+- **`min_worker_version`** is the oldest `weft-worker` the release runs against. Set it in
+  `release/manifest.json`, in the commit you tag. The updater
   reads it before it pauses anything, holds it to what `weft.worker_bin` probes as (the
   version in `worker_version`, `weft-worker 0.2.0 (weft@dev)`), and refuses a release asking
   for a newer worker, at every poll, until the worker is updated. A worker it cannot probe is
   refused the same way.
-- **The desktop has no such check yet.** Weft clients do not report their versions, so the
-  oldest desktop a release supports is a rule held here, by whoever tags: **never serve a v2
-  value the current desktop release does not decode.** The desktop decodes v2 strictly, so a
-  host serving a value the installed desktop does not know puts every connected desktop in its
-  refused state. A new value ships in a desktop release first, and only then in a host release
-  (weft/decode-acceptance-criteria-1c0c was that ordering fix).
+- **`min_client_build`** is the oldest Weft client build the release serves. Nobody sets it: the
+  release workflow does, as above. The updater does not install a release while a client this host
+  knows is below it. See [The client check](#the-client-check).
+
+### The client check
+
+Weft clients decode v2 strictly: one that meets a key, value or capability it does not know refuses
+the host until it is updated. So a client has to read a new value before a host serves it.
+
+A client's build is the commit count of weft's `main` it was built from, and `min_client_build` is
+the count of the weft commit the release was tested against. That is stricter than any one value
+needs, and clients update themselves to it: weft's release builder publishes the head of `main` to
+the Macs and, through TestFlight, to the iPhone.
+
+At every poll, before it pauses anything or downloads the tarball, the updater holds each client in
+`shuttle clients` to the minimum. One whose build is lower, `dev` or unknown holds the release. An
+old client can connect for the first time after that, so the updater checks again just before it
+pauses dispatch, which skips the poll with dispatch untouched, and then on every pass of the drain
+and just before the install, where a hold ends the attempt at once and dispatch resumes.
+`updater.log` names every client holding the release:
+
+```
+v0.8.0 is held by client "Steve’s MacBook" (5f0c9a7e-2b14-4c8d-9e31-7a6b5c4d3e2f): build 142, needs 200 or newer
+skipping this poll: v0.8.0 waits until each client above has updated or been forgotten
+```
+
+To clear a hold, update the client and let it connect, or, for a device no longer in use, run
+`shuttle clients forget <device>` with the id in parentheses. The next poll installs the release
+with nothing else to do. A forgotten client that connects again is listed again, and holds again. An
+iPhone build run from Xcode reports build `1`, so it holds every release until TestFlight's build
+replaces it.
+
+`shuttle clients --json` says, for each client and for `weft-worker`, whether it is compatible with
+the host and with a release that is waiting, and the build or version each needs. The host's answer
+is for the shuttle that runs the command, so ask the one installed on the host. A waiting release
+is the one the updater last recorded and has not installed: held by a client, refused for its
+worker, skipped for a terminal or a pause, or fallen back from. A `null` `compatible` means no
+minimum is known: a dev build has none for clients, nor has a release from before
+`min_client_build`, which installs without this check.
+
+It does not cover:
+
+- **A value weft's `main` does not read yet.** The check brings clients to that commit and no
+  further. Land a new value in weft before the shuttle that serves it is tagged.
+- **A client this host has never seen,** or has not seen since it was forgotten.
+- **`make install`,** which bypasses the updater. Before installing by hand, hold the builds in
+  `shuttle clients` to `git -C ~/code/weft rev-list --count HEAD` yourself.
+- **Rolling a client back later.** Do not take a client below the running host's minimum, which is
+  `host.min_client_build` in `shuttle clients --json`.
+- **A weft release that failed to build.** Clients cannot reach a build that was never published, so
+  it holds shuttle's releases too, and that failure is quiet today
+  (weft/failed-release-builder-4af9). When every client is held at the same older build, look there.
+
+**The first release carrying this check still needs every client checked by hand before the tag:**
+the desktop on both Macs and the iPhone app, each on a build of the weft commit it is tested against
+or later. The updater that installs it is the one before it, and v0.7.0 and earlier ignore
+`min_client_build`.
 
 ### Checking a `weft-worker` build against a shuttle
 
@@ -118,156 +179,20 @@ It does not cover:
 - whether events agree with the run that was launched, the ledger or the probe, which only a live
   segment has.
 
-### Precondition for the first release that writes the `host` event
+### Ordering the updater does not check
 
-The `host` event (weft-service/v2 §10) is the first such value. Strict decoders refuse an event
-name they do not know, which ends a client's connection on the refused state, and this host
-writes one the first time dispatch pauses or resumes, which an update always does.
+**The host before `weft-worker`, for `verification`.** A worker from weft/prepare-record-one-8456
+or later puts `verification` on its verify stage's `stage` event (weft-service/v2 §8.4), and a host
+from before shuttle/serve-weft-run-fb12, first released in v0.7.0, refuses that event as carrying
+an undeclared key, which ends the segment as a protocol failure. `min_worker_version` is only a
+floor, so the updater does not catch a worker that is too new; `shuttle worker-check`, above, does.
+Update the host first, by `make install` too, and do not roll it back past that release while such
+a worker is installed.
 
-**Do not tag the first release carrying it until every client in use reads it:** the desktop on
-both Macs and the iPhone app. A build that reads it works against a host with or without it, so
-that step can finish well ahead of the tag. weft's `docs/upgrade-runbook.md`, "Writing the `host`
-event", is the rollout, and the same order holds for a `make install` of this code. Do not roll a
-client back past that build afterwards.
-
-### Precondition for the first release that declares `ticket_test`
-
-The `ticket_test` capability and `last_test` (weft-service/v2 §5.5) are the next such values, with
-the `testing` status and `counts.testing` beside them. §5.5's rollout has a host serve the status
-and the count no later than it declares `ticket_test`.
-
-**Do not tag the first release carrying `ticket_test` until both hold:**
-
-- shuttle/bump-tk-treat-9efb is in it.
-- Every client in use, the desktop on both Macs and the iPhone app, runs a build that reads
-  `last_test` and the capability (weft/weft-client-decodes-ee81).
-
-The same order holds for a `make install` of this code. Do not roll a client back past that build
-afterwards.
-
-### Precondition for the first release that serves `attachments` or declares `image_reader`
-
-A ticket's `attachments` and the `image_reader` capability (weft-service/v2 §5.6) are the next such
-values. This host serves the key on every ticket and declares the capability whether or not a token
-is configured, so either is in the first release of this code. Older clients refuse the key and the
-id, and the builds of the section above, from weft/weft-client-decodes-ee81, are among them.
-
-**Do not tag the first release carrying either until every client in use reads both:** the desktop
-on both Macs and the iPhone app, each on a build from weft/contract-add-ticket-90c9 or later. Such a
-build works against a host with or without either, so that step can finish well ahead of the tag.
-weft's `docs/upgrade-runbook.md`, "Serving `attachments` and `image_reader` (§5.6)", is the rollout,
-and the same order holds for a `make install` of this code. Do not roll a client back past that
-build afterwards.
-
-### Precondition for the first release that serves `workflow_kind` or the `generic` reason
-
-A ticket's `workflow_kind`, `how`, `commands`, `machine` and `observer`, and the `generic`
-eligibility reason (weft-service/v2 §5.9), are the next such values. This host serves the five keys
-on every ticket summary and gives the reason on every generic ticket, so all of them are in the
-first release of this code. Older clients refuse the keys and the reason, and the builds of the
-sections above are among them.
-
-The rest of what this host serves of §5.9 needs the same client build: a report's `book`, the `book`
-event, and the `book_not_found`, `not_generic` and `not_reopened` codes. This host does not declare the
-`books` capability, which such a build reads as not served, so its absence needs no precondition.
-Declaring it is shuttle/declare-books-capability-d1fd, under the same client build.
-
-**Do not tag the first release carrying them until every client in use reads them:** the desktop
-on both Macs and the iPhone app, each on a build from weft/contract-books-steps-b3bf or later. Such
-a build works against a host with or without them, so that step can finish well ahead of the tag.
-weft's `docs/upgrade-runbook.md`, "Serving books (§5.9)", is the rollout, and the same order holds
-for a `make install` of this code. Do not roll a client back past that build afterwards.
-
-### Precondition for the first release that serves `report` or declares `report_moves` or `report_token`
-
-A ticket's `report`, the `report_moves` and `report_token` capabilities and the `not_a_report`,
-`move_not_admitted` and `no_move_to_undo` codes (weft-service/v2 §5.8) are the next such values.
-This host serves the key on every ticket summary and declares both ids, `report_token` whether or
-not an intake is configured, so all of them are in the first release of this code. Older clients
-refuse the key, the ids and the codes.
-
-**Do not tag the first release carrying them until every client in use reads them:** the desktop
-on both Macs and the iPhone app, each on a build from weft/contract-reports-ticket-c4e1 or later.
-Such a build works against a host with or without them, so that step can finish well ahead of the
-tag. weft's `docs/upgrade-runbook.md`, "Serving `report`, `report_moves` and `report_token` (§5.8)",
-is the rollout, and the same order holds for a `make install` of this code. Do not roll a client
-back past that build afterwards.
-
-### Precondition for a release that declares `notebook`
-
-The `notebook` capability, its `observer_not_found`, `notebook_entry_not_found` and
-`notebook_entry_retired` codes and the `notebook` event (weft-service/v2 §5.7) are such values too.
-This host declares the capability on every build, `not_served` where no observer registration holds a
-notebook, so holding none does not lift the condition. Older clients refuse the id, the codes and the
-event.
-
-**v0.5.0 was the first release carrying them (shuttle/serve-observer-s-2cd4), so the condition holds
-now for every client that connects:** the desktop on both Macs and the iPhone app, each on a build from
-weft/contract-observer-s-a050 or later. Update a client from before it before connecting it, and do
-not roll one back past that build. weft's `docs/upgrade-runbook.md`, "Serving `notebook` (§5.7)", is
-the rollout.
-
-### Precondition for a release that declares `project_bind`
-
-The `project_bind` capability and its `project_not_unbound`, `no_origin`, `restart_blocked` and
-`bind_failed` codes (weft-service/v2 §5.10) are such values too. This host always declares the
-capability, and serves it. Older clients refuse the id and the codes.
-
-**v0.5.0 was the first release carrying them (shuttle/serve-bind-action-1abf), so the condition holds
-now for every client that connects:** the desktop on both Macs and the iPhone app, each on a build from
-weft/contract-add-bind-c832 or later. Update a client from before it before connecting it, and do not
-roll one back past that build. weft's runbook has no section for it; the rollout is in the contract's
-§5.10.
-
-### Precondition for the first release that serves `verification`
-
-`verification` on a run's `verify` stage row and on its `stage` event (weft-service/v2 §8.4) is the
-next such value, from shuttle/serve-weft-run-fb12. This host serves the key only where the worker
-reported it, so it reaches clients once `weft-worker` is a build from weft/prepare-record-one-8456 or
-later. Clients from before that ticket refuse the key.
-
-Such a worker needs this host too: an older host refuses the worker's `stage` event as carrying an
-undeclared key, and the segment ends as a protocol failure. `min_worker_version` is only a floor, so
-nothing checks this. **Update in this order:**
-
-1. Every client in use, the desktop on both Macs and the iPhone app, to a build from
-   weft/prepare-record-one-8456 or later. Such a build works against a host with or without the key,
-   so this step can finish well ahead of the tag.
-2. The host, to the first release carrying shuttle/serve-weft-run-fb12.
-3. `weft-worker`, to a build from weft/prepare-record-one-8456 or later.
-
-The same order holds for a `make install` of this code. Do not roll a client back past that build
-afterwards, or the host back past step 2 while such a worker is installed.
-
-### Precondition for the first release that declares `rework_notes`
-
-The `rework_notes` capability (weft-service/v2 §5.8) is the next such value, from
-shuttle/carry-reviewer-instructions-3108. This host declares it on every build, `not_served` where no
-report-triggered agent is loaded, so a host without the groomer does not lift the condition. Clients
-from before weft/contract-reviewer-s-b0f1 refuse a discovery document carrying the id, and so the host.
-
-**Do not tag that release until every client in use, the desktop on both Macs and the iPhone app,
-runs a build from weft/contract-reviewer-s-b0f1 or later.** Such a build works against a host with or
-without the id, so the clients can be updated well ahead of the tag. The same holds for a
-`make install` of this code. Do not roll a client back past that build afterwards. weft's
-`docs/upgrade-runbook.md`, "Serving `rework_notes` (§5.8)", is the rollout.
-
-A host in tk's hosted mode also needs its tk server on a build with `clear_fields` on `ticket_edit`
-(ticket/create-groom-ticket-04c0): a groom that answers a note and assumes nothing clears the last
-groom's assumptions with it.
-
-### Precondition for the first release that declares `ticket_correct`
-
-The `ticket_correct` capability (weft-service/v2 §5.11) is the next such value, from
-shuttle/apply-corrected-grooming-8ba7. This host declares it on every build, and serves it. Clients
-from before weft/contract-correct-ticket-f195 refuse a discovery document carrying the id, and so the
-host. That includes the builds of the sections above.
-
-**Do not tag that release until every client in use, the desktop on both Macs and the iPhone app,
-runs a build from weft/contract-correct-ticket-f195 or later.** Such a build works against a host with
-or without the id, so the clients can be updated well ahead of the tag. The same holds for a
-`make install` of this code. Do not roll a client back past that build afterwards. weft's
-`docs/upgrade-runbook.md`, "Serving `ticket_correct` (§5.11)", is the rollout.
+**The tk server before the host, for `rework_notes`.** A host in tk's hosted mode needs its tk
+server on a build with `clear_fields` on `ticket_edit` (ticket/create-groom-ticket-04c0) before it
+runs shuttle/carry-reviewer-instructions-3108, first released in v0.7.0: a groom that answers a
+note and assumes nothing clears the last groom's assumptions with it.
 
 ## Releases are the deploy channel
 
@@ -279,23 +204,26 @@ loom's updater is the shape, and its doc excludes apps that cannot lose in-memor
 restart, which is this one. A restart here kills what the daemon supervises, leaves a
 forward-only ledger migrated, and reaches desktops that decode strictly. So a cycle runs:
 
-1. **Download and verify.** The tarball and manifest against `checksums.txt`, the worker against
-   the manifest; extract only the `shuttle` binary, refusing an archive with an entry that climbs
+1. **Check and download.** The manifest first, against `checksums.txt`: record the release as
+   waiting, hold [every known client](#the-client-check) to it, and skip the poll for a standing
+   pause or an open terminal. Then the worker against the manifest, and the tarball against
+   `checksums.txt`; extract only the `shuttle` binary, refusing an archive with an entry that climbs
    out of it; stage it beside the target and run it, which must report the tag. Read the running
-   build from `/v2/service`. Anything refused here retries at the next poll with dispatch
+   build from `/v2/service`. Anything held or refused here retries at the next poll with dispatch
    untouched.
 2. **Pause `weft-worker`,** with reason `update`. Clients see it on `dashboard.host`, as the
    `host` event, and on waiting entries' `host_paused`, in words that name the update. A pause
    that already stands is left alone and the poll skipped: the updater never takes over or lifts
    an operator's, auth or streak pause.
 3. **Drain.** Wait for the ledger to show nothing a restart would kill, never signalling anything.
-   Then raise the [restart barrier](#the-restart-barrier), which makes that final check and holds
-   it true: from here the update runs to its end.
+   A client the release would lock out that connects meanwhile ends the attempt. Then raise the
+   [restart barrier](#the-restart-barrier), which makes that final check and holds it true: from
+   here only a client that first connects before the install stops the update.
 4. **Back up** `runs.db` with `VACUUM INTO`, which reads through the WAL, to
    `~/.shuttle/backups/runs.db.<stamp>.pre-<tag>`. The newest three are kept.
-5. **Install.** Rename the staged binary over `~/.local/bin/shuttle`, keeping the old one as
-   `shuttle.previous`. A rename, never a write in place: macOS kills a process whose signed
-   executable's pages change.
+5. **Install.** Check the clients once more, then rename the staged binary over
+   `~/.local/bin/shuttle`, keeping the old one as `shuttle.previous`. A rename, never a write in
+   place: macOS kills a process whose signed executable's pages change.
 6. **Restart** the daemon and watchdog: `<new binary> updater rebootstrap`, which is bootout and
    bootstrap. It re-registers the export job first, following config.json as `install daemon`
    does (installed when `export.destination` is set, removed when not): launchd spawns that job
@@ -417,16 +345,17 @@ install updater` is the remedy in both cases.
 
 As in loom, a `dev` build always updates to the latest release, whatever that is, so a host never
 stays on an unreleased binary. `make install` on a host running the updater therefore lasts until
-the next poll; to run an unreleased build for longer, `launchctl bootout` the updater first.
+the next poll, or as long as something holds that release; to run an unreleased build for longer,
+`launchctl bootout` the updater first.
 
 ### A host's first update
 
 A host without the updater needs it installed once by hand, at a point you would otherwise have
 installed by hand: pause `weft-worker`, wait until nothing runs, back up `runs.db`, `make install`,
 `shuttle install daemon`, check `host_build`, resume. That build is `dev`, so its updater installs
-the latest release at its first poll. The repository must be public by then: the updater fetches
-with no credential, and until there is a public release it logs a 404 at every poll and does
-nothing else.
+the latest release at its first poll that nothing holds. The repository must be public by then: the
+updater fetches with no credential, and until there is a public release it logs a 404 at every poll
+and does nothing else.
 
 `weft.listen` must be set, to an address the daemon itself accepts: `127.0.0.0/8` or
 `100.64.0.0/10`. With no `/v2/service` to confirm a build against, the updater refuses every release,

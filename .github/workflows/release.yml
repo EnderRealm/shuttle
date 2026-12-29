@@ -4,7 +4,8 @@ on:
   push:
     tags:
       - 'v*'
-  # A dispatched run on a branch runs the tests and publishes nothing.
+  # A dispatched run on a branch runs the tests, generates the manifest and
+  # publishes nothing.
   workflow_dispatch:
 
 permissions:
@@ -26,11 +27,13 @@ jobs:
       # warp's tests/fixtures/book-v1 from a warp checkout beside it; both fail
       # without them. Siblings rather than subdirectories keep shuttle's tree
       # clean for GoReleaser. weft and warp are private, so these take a
-      # read-only token on them.
+      # read-only token on them. weft comes with its whole history, because its
+      # commit count is the build number the manifest asks of clients.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: EnderRealm/weft
           path: weft
+          fetch-depth: 0
           token: ${{ secrets.WEFT_READ_TOKEN }}
           persist-credentials: false
 
@@ -49,6 +52,14 @@ jobs:
       - name: Test
         working-directory: shuttle
         run: go test ./...
+
+      # After the tests, from the checkout they ran against. The one count goes
+      # into the published manifest and, through the environment, the binary.
+      - name: Generate the manifest
+        working-directory: shuttle
+        run: |
+          count=$(sh scripts/release-manifest.sh ../weft)
+          echo "MIN_CLIENT_BUILD=$count" >> "$GITHUB_ENV"
 
       - name: Run GoReleaser
         if: startsWith(github.ref, 'refs/tags/v')

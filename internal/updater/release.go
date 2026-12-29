@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,13 +23,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"shuttle/internal/ledger"
 )
 
 const (
 	binaryName     = "shuttle"
 	checksumsAsset = "checksums.txt"
-	// manifestAsset is release/manifest.json, published beside the tarball
-	// and listed in checksums.txt.
+	// manifestAsset is release/manifest.json with min_client_build added
+	// (scripts/release-manifest.sh), published beside the tarball and listed in
+	// checksums.txt.
 	manifestAsset = "manifest.json"
 	// stagedPattern names a verified binary waiting beside the install target.
 	stagedPattern = ".shuttle-update-*"
@@ -146,48 +150,81 @@ func wanted(current, tag string) (bool, error) {
 	return !ok || running.before(latest), nil
 }
 
+// Waiting is the release the ledger holds as waiting, nil for none. One that
+// current no longer wants, as after a `make install` past it, is not waiting.
+func Waiting(store *ledger.Store, current string) (*ledger.WaitingRelease, error) {
+	waiting, err := store.WaitingRelease()
+	if waiting == nil || err != nil {
+		return nil, err
+	}
+	if want, err := wanted(current, waiting.Release); !want || err != nil {
+		return nil, err
+	}
+	return waiting, nil
+}
+
 // manifest is what a release declares about the host it needs. Unknown keys
 // are ignored: an updater that refused them could never install the release
 // that teaches it what they mean.
 type manifest struct {
 	MinWorkerVersion string `json:"min_worker_version"`
+	// MinClientBuild is raw so that a null, which is not a build, is refused
+	// rather than read as an absent key.
+	MinClientBuild json.RawMessage `json:"min_client_build"`
 }
 
-// parseManifest reads a manifest and the minimum it declares.
-func parseManifest(data []byte) (semver, string, error) {
+// Minimums is the oldest worker and Weft client a build runs with.
+type Minimums struct {
+	// Worker is a semver.
+	Worker string
+	// Client is a build number, nil where none is declared.
+	Client *int64
+}
+
+// ParseManifest reads the minimums a manifest declares.
+func ParseManifest(data []byte) (Minimums, error) {
 	var m manifest
 	if err := json.Unmarshal(data, &m); err != nil {
-		return semver{}, "", fmt.Errorf("%s: %w", manifestAsset, err)
+		return Minimums{}, fmt.Errorf("%s: %w", manifestAsset, err)
 	}
-	minimum, ok := parseSemver(m.MinWorkerVersion)
-	if !ok {
-		return semver{}, "", fmt.Errorf("%s: min_worker_version %q is not a semver", manifestAsset, m.MinWorkerVersion)
+	if _, ok := parseSemver(m.MinWorkerVersion); !ok {
+		return Minimums{}, fmt.Errorf("%s: min_worker_version %q is not a semver", manifestAsset, m.MinWorkerVersion)
 	}
-	return minimum, m.MinWorkerVersion, nil
+	needs := Minimums{Worker: m.MinWorkerVersion}
+	if m.MinClientBuild != nil {
+		build, err := strconv.ParseInt(string(m.MinClientBuild), 10, 64)
+		if err != nil || build < 1 {
+			return Minimums{}, fmt.Errorf("%s: min_client_build %s is not a positive integer", manifestAsset, m.MinClientBuild)
+		}
+		needs.Client = &build
+	}
+	return needs, nil
 }
 
-// checkWorker refuses a release that needs a newer worker than the probe
-// found. A worker that cannot be read is a refusal too: a host that cannot
-// show it meets the minimum must not risk failing to.
-func checkWorker(data []byte, probe func() (string, error)) error {
-	minimum, stated, err := parseManifest(data)
-	if err != nil {
-		return err
-	}
-	description, err := probe()
-	if err != nil {
-		return fmt.Errorf("probe weft.worker_bin: %w", err)
-	}
+// ClientMeets reports whether a client of build, as the ledger holds it, is at
+// least minimum. A build that is unknown or not a number cannot be shown to be.
+func ClientMeets(build sql.NullString, minimum int64) bool {
+	have, err := strconv.ParseInt(build.String, 10, 64)
+	return err == nil && have >= minimum
+}
+
+// CheckWorker holds a worker's self-description to minimum, a semver, and says
+// why it falls short.
+func CheckWorker(description, minimum string) error {
 	m := workerPattern.FindStringSubmatch(description)
 	if m == nil {
-		return fmt.Errorf("worker reports %q, which names no semver to hold against the release's minimum %s", description, stated)
+		return fmt.Errorf("worker reports %q, which names no semver to hold against the minimum %s", description, minimum)
 	}
 	have, ok := parseSemver(m[1])
 	if !ok {
 		return fmt.Errorf("worker version %q is not a semver", m[1])
 	}
-	if have.before(minimum) {
-		return fmt.Errorf("release needs worker %s or newer and weft.worker_bin is %s", stated, m[1])
+	need, ok := parseSemver(minimum)
+	if !ok {
+		return fmt.Errorf("minimum worker version %q is not a semver", minimum)
+	}
+	if have.before(need) {
+		return fmt.Errorf("needs worker %s or newer and weft.worker_bin is %s", minimum, m[1])
 	}
 	return nil
 }
@@ -266,6 +303,8 @@ type staged struct {
 	path string
 	// build is what /v2/service reports once the daemon runs this binary.
 	build string
+	// minClient is the oldest client the release serves, nil for no minimum.
+	minClient *int64
 }
 
 // stage writes the verified binary beside bin, so the install is a rename on
