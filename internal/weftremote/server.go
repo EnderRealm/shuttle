@@ -279,6 +279,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case version == "v2":
+		s.recordClient(r)
 		s.serveV2(w, r, path)
 		return
 	case version == "releases":

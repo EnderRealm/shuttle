@@ -426,6 +426,14 @@ CREATE TABLE incidents (
 CREATE UNIQUE INDEX incidents_open ON incidents(agent, signature) WHERE acknowledged_at IS NULL;
 ```
 
+`weft_clients` (schema 18) is each Weft client that has made an authenticated v2 request, from
+the client headers of weft-service/v2 §4.4: its name, platform, build and last-seen time, keyed
+by device id. An app from before those headers is recognised by its User-Agent and keyed
+`<platform>@<ip>` until an updated one connects from that address; any other caller without a
+device id is not recorded. A request writes only when a field changed or the stored last-seen is a
+minute old, so last-seen trails the client's last request by up to that, and an idle client that
+holds only an event stream makes no request at all.
+
 ### 6.1 Run state machine
 
 `claimed → running → completed | failed`, plus `unknown` (daemon restart) and
@@ -1055,6 +1063,8 @@ shuttle pause <agent> | resume <agent>
 shuttle prune --older 30d
 shuttle install daemon | uninstall  launchd (§13)
 shuttle state export                copy the run state to export.destination (§4.2)
+shuttle clients [--json]            each Weft client's name, platform, build, last-seen time and device id
+shuttle clients forget <device>     remove a retired device; one still in use is listed again
 shuttle worker-check <worker-bin> <fixtures>...  whether this shuttle reads a weft-worker build (docs/releasing.md)
 shuttle version
 ```

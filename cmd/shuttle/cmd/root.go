@@ -17,7 +17,8 @@ Usage: shuttle <command> [args]
 
 Implemented: 'version', 'agents', 'daemon', 'status', 'runs', 'show', 'ack',
 'preflight', 'pause', 'resume', 'install', 'uninstall', 'deliver', 'reconcile',
-'updater', 'weft', 'worker-check', 'observer', 'state', 'run' and 'groom'.
+'updater', 'weft', 'clients', 'worker-check', 'observer', 'state', 'run' and
+'groom'.
 Manual and daemon claims execute the same retained, sandboxed pipeline; --dry-run
 stops after inputs and prompt. The rest is the phase 1 surface (docs/phase1-design.md §12) that the
 remaining phase 1 tickets fill in.
@@ -58,6 +59,12 @@ Hosted weft:
                                  the project from /v2/projects
   weft unbind <project>        Remove a binding the same way; the checkout
                                  stays on disk
+  clients [--json]             Each Weft client's name, platform, build and when
+                                 it was last seen, to the minute, and the
+                                 device id 'forget' takes; --json prints them
+                                 as one JSON object
+  clients forget <device>      Remove a retired device; one still in use is
+                                 listed again by its next request
   worker-check <worker-bin> <fixtures>...
                                Whether this Shuttle can read a weft-worker
                                  build: its version document and its event

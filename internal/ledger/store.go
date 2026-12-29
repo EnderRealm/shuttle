@@ -153,7 +153,7 @@ func migrate(db *sql.DB) error {
 		current = n
 	}
 	// Must precede both the schema apply and the marker write: on an unknown
-	// old or too-new database neither may run. Versions 2 to 16 are the
+	// old or too-new database neither may run. Versions 2 to 17 are the
 	// supported migration sources, and a fresh database takes the same path so
 	// they cannot drift: schemaSQL lays down (or finds) the schema-2 tables,
 	// migrateWeftV2 carries them to 3, weftVisibilitySQL to 4,
@@ -161,7 +161,8 @@ func migrate(db *sql.DB) error {
 	// weftAgentUserSQL to 8, weftHostCleanupSQL to 9, weftQueueDismissSQL
 	// to 10, weftStructuredQuestionsSQL to 11, weftAgentUIDSQL to 12,
 	// weftBooksSQL to 13, snagReportsSQL to 14, snagGroomSQL to 15,
-	// weftVerificationSQL to 16 and snagReworkRoundsSQL to 17.
+	// weftVerificationSQL to 16, snagReworkRoundsSQL to 17 and weftClientsSQL
+	// to 18.
 	if err := checkVersion(current); err != nil {
 		return err
 	}
@@ -260,8 +261,13 @@ func migrate(db *sql.DB) error {
 			return fmt.Errorf("migrate to schema 16: %w", err)
 		}
 	}
-	if _, err := tx.Exec(snagReworkRoundsSQL); err != nil {
-		return fmt.Errorf("migrate to schema 17: %w", err)
+	if current < 17 {
+		if _, err := tx.Exec(snagReworkRoundsSQL); err != nil {
+			return fmt.Errorf("migrate to schema 17: %w", err)
+		}
+	}
+	if _, err := tx.Exec(weftClientsSQL); err != nil {
+		return fmt.Errorf("migrate to schema 18: %w", err)
 	}
 	if _, err := tx.Exec(
 		`INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)`,
@@ -273,7 +279,7 @@ func migrate(db *sql.DB) error {
 }
 
 // checkVersion is the two-way guard. A current of 0 is a fresh database and
-// versions 2 to 16 are the supported migration sources.
+// versions 2 to 17 are the supported migration sources.
 func checkVersion(current int) error {
 	if current != 0 && current < 2 {
 		return fmt.Errorf("%w: on disk %d, this binary writes %d", ErrSchemaOutdated, current, schemaVersion)

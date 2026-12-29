@@ -30,7 +30,9 @@ package ledger
 // (weft-service/v2 §8.4).
 // schemaVersion 17: the rounds of a report reworked with a reviewer's note
 // (weft-service/v2 §5.8).
-const schemaVersion = 17
+// schemaVersion 18: the Weft clients that connect and the build each last
+// reported (weft-service/v2 §4.4).
+const schemaVersion = 18
 
 // schemaSQL is the schema-2 DDL: §6 plus weft-remote/v1. IF NOT EXISTS
 // throughout because migrate applies it to a fresh database and to a schema-2
@@ -455,6 +457,17 @@ CREATE TABLE snag_rework_rounds (
   answer_updated TEXT, answer_groomed_at TEXT, answer_proposal TEXT
 );
 CREATE INDEX snag_rework_rounds_report ON snag_rework_rounds(report);
+`
+
+// weftClientsSQL is schema 18: weft_clients, each Weft client that has made a
+// v2 request, keyed by the device id it reports (§4.4) or, for an app from
+// before the client headers, by "<platform>@<ip>". name, platform and build are
+// NULL while unknown. last_seen trails the client's last request by up to
+// WeftClientSeenInterval. No row expires: `shuttle clients forget` removes one.
+const weftClientsSQL = `
+CREATE TABLE weft_clients (
+  device TEXT PRIMARY KEY, name TEXT, platform TEXT, build TEXT, last_seen TEXT NOT NULL
+);
 `
 
 // weftAgentUIDBackfillKey is the schema_meta row the migration to schema 12
