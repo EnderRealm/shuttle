@@ -211,6 +211,10 @@ func Home() (string, error) {
 	if h := os.Getenv(EnvHome); h != "" {
 		return h, nil
 	}
+	return defaultHome()
+}
+
+func defaultHome() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -231,6 +235,16 @@ func ObserverSocket() string {
 // LedgerPath returns Home()/runs.db, the run ledger (§6).
 func LedgerPath() (string, error) {
 	home, err := Home()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ledgerFile), nil
+}
+
+// DefaultLedgerPath returns ~/.shuttle/runs.db, the host's live ledger,
+// whatever $SHUTTLE_HOME says.
+func DefaultLedgerPath() (string, error) {
+	home, err := defaultHome()
 	if err != nil {
 		return "", err
 	}

@@ -36,7 +36,8 @@ dispatch touched. `weft-remote/v1` routes keep serving reads; every v1
 mutation answers 503 `host_paused`, though a recorded v1 idempotency key still
 replays.
 Opening an existing `runs.db` migrates it in place (§14.1 of that contract):
-back it up first, as `runs.db.v1-<stamp>`.
+back it up first, as `runs.db.v1-<stamp>`. A build from a checkout refuses to
+migrate `~/.shuttle/runs.db`, unless `make install` built it.
 
 A completed run whose output is not silent and whose manifest declares an
 `email` output emails its report through Cloudflare Email Service, using
@@ -76,8 +77,9 @@ go vet ./...
 `make dev` builds `./shuttle`. `make install` builds the binary into
 `~/.local/bin`; run `shuttle install daemon` separately to install the service.
 Once the updater runs, that binary is a dev build and the next poll replaces it
-with the latest release, unless something holds that release
-([docs/releasing.md](docs/releasing.md)).
+with the latest release, unless something holds that release. On a host that runs
+Shuttle, set `SHUTTLE_HOME` to a scratch directory for commands run from a
+checkout ([docs/releasing.md](docs/releasing.md#dev-builds)).
 The daemon environment is persisted to `~/.shuttle/daemon-env` and contains
 only `SHUTTLE_HOME`, `SHUTTLE_AGENTS_DIR`, and the baked `PATH`; credentials
 remain in Keychain. Default tests exercise local fixtures, temporary stores, and

@@ -11,6 +11,9 @@ import (
 
 	sqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	"shuttle/internal/config"
+	"shuttle/internal/version"
 )
 
 // The ledger is a private operator record — session ids, error text, run
@@ -34,6 +37,11 @@ var ErrSchemaOutdated = errors.New("run ledger schema is outdated")
 // know about simply stop being written, and nothing surfaces the gap. The
 // remedy is updating shuttle.
 var ErrSchemaTooNew = errors.New("run ledger schema is newer than this binary")
+
+// ErrLiveMigration is returned by Open when a dev build would migrate the
+// host's live ledger. Migrations only go forward, so one command run from a
+// checkout would leave the installed shuttle unable to open its own ledger.
+var ErrLiveMigration = errors.New("refusing to migrate the live run ledger from a dev build")
 
 // Store is the run ledger, ~/.shuttle/runs.db.
 type Store struct {
@@ -78,7 +86,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if err := migrate(db); err != nil {
+	if err := migrate(db, path); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -133,7 +141,7 @@ func restrict(path string) error {
 	return nil
 }
 
-func migrate(db *sql.DB) error {
+func migrate(db *sql.DB, path string) error {
 	// schema_meta may not exist on a fresh database; create it before reading
 	// the version so the check is uniform across fresh and existing files.
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
@@ -168,6 +176,11 @@ func migrate(db *sql.DB) error {
 	}
 	if current == schemaVersion {
 		return nil
+	}
+	if current != 0 && !version.MigratesLiveLedger() {
+		if err := checkNotLive(path, current); err != nil {
+			return err
+		}
 	}
 	// Forward-only and transactional (weft-service/v2 §14.1): a failure
 	// anywhere leaves the schema-2 ledger as it was, marker included.
@@ -288,6 +301,34 @@ func checkVersion(current int) error {
 		return fmt.Errorf("%w: on disk %d, this binary writes %d", ErrSchemaTooNew, current, schemaVersion)
 	}
 	return nil
+}
+
+// checkNotLive refuses the ledger at the default location. It compares files
+// rather than $SHUTTLE_HOME, which the launchd plists set to the default, and
+// rather than path text, which has more than one spelling for the same file.
+func checkNotLive(path string, current int) error {
+	live, err := config.DefaultLedgerPath()
+	if err != nil {
+		return err
+	}
+	liveInfo, err := os.Stat(live)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, liveInfo) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s is at schema %d and this build would move it to %d, which the installed shuttle may not open; "+
+		"use a scratch ledger instead, with %s=$(mktemp -d) before the command, "+
+		"or `make install` to put this build on the host and let it migrate (docs/releasing.md, \"Dev builds\")",
+		ErrLiveMigration, live, current, schemaVersion, config.EnvHome)
 }
 
 // timestamp renders a write time in the ledger's format: RFC3339 in UTC.

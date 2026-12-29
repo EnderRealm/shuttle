@@ -18,6 +18,18 @@ var Current = "dev"
 // builds. A dev build knows none and leaves it empty.
 var MinClientBuild string
 
+// LiveLedgerMigration, when set, lets a dev build migrate the host's live
+// ledger. Only `make install` sets it, by ldflags: that build is put on a host
+// on purpose, where one run from a checkout reaches the live ledger by
+// accident.
+var LiveLedgerMigration string
+
+// MigratesLiveLedger reports whether this build may migrate the host's live
+// ledger to its own schema.
+func MigratesLiveLedger() bool {
+	return Current != "dev" || LiveLedgerMigration != ""
+}
+
 // String returns the human-facing version: the release semver when set,
 // otherwise a VCS-stamped dev string (dev (<sha7>[, dirty])).
 func String() string {

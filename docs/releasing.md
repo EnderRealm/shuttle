@@ -348,15 +348,149 @@ stays on an unreleased binary. `make install` on a host running the updater ther
 the next poll, or as long as something holds that release; to run an unreleased build for longer,
 `launchctl bootout` the updater first.
 
+**From source, use a scratch state root.** A command run from a checkout opens `~/.shuttle`, the
+host's own state, unless `SHUTTLE_HOME` says otherwise:
+
+```sh
+SHUTTLE_HOME=$(mktemp -d) go run ./cmd/shuttle clients --json
+```
+
+The scratch root starts empty, with a fresh ledger and no `config.json`. It does not cover launchd:
+`install daemon`, `install updater` and `uninstall` act on the host's real jobs whatever
+`SHUTTLE_HOME` says, and an install pins the scratch root into them. Do not run those from a
+checkout.
+
+A dev build refuses to migrate `~/.shuttle/runs.db`, and leaves its schema as it was:
+
+```
+refusing to migrate the live run ledger from a dev build: /Users/you/.shuttle/runs.db is at schema 17 and this build would move it to 18, ...
+```
+
+The checkout's schema is newer than the host's ledger. Migrations only go forward, so one command
+would leave the installed shuttle unable to open its own ledger. The refusal covers only that: where
+the schemas match, a dev build opens the live ledger, and a command that writes, writes to it.
+
+**`make install` is the deliberate step.** It stamps `version.LiveLedgerMigration`, which `make dev`,
+`go build` and `go run` leave unset, so the build it installs migrates the ledger the first time it
+opens it. After that an older release cannot open the ledger, so back up `runs.db` first, and leave
+the updater out until a release with that schema ships: one that polls sooner installs the latest
+release, which cannot start, and falls back. `shuttle install daemon` starts the updater too, so
+boot the jobs out and start the daemon and watchdog alone, as in steps 1 and 4 of
+[the recovery](#recovering-a-ledger-a-newer-build-has-migrated).
+
 ### A host's first update
 
 A host without the updater needs it installed once by hand, at a point you would otherwise have
 installed by hand: pause `weft-worker`, wait until nothing runs, back up `runs.db`, `make install`,
 `shuttle install daemon`, check `host_build`, resume. That build is `dev`, so its updater installs
-the latest release at its first poll that nothing holds. The repository must be public by then: the
-updater fetches with no credential, and until there is a public release it logs a 404 at every poll
-and does nothing else.
+the latest release at its first poll that nothing holds. It also migrates an older ledger as it
+starts, so install from a commit whose schema the latest release has. The repository must be public
+by then: the updater fetches with no credential, and until there is a public release it logs a 404 at
+every poll and does nothing else.
 
 `weft.listen` must be set, to an address the daemon itself accepts: `127.0.0.0/8` or
 `100.64.0.0/10`. With no `/v2/service` to confirm a build against, the updater refuses every release,
 and it reads the service token only after that check, since the token travels over plain HTTP.
+
+## Recovering a ledger a newer build has migrated
+
+Every ledger command of the installed shuttle fails, and `updater.log` repeats the same error after
+`open ledger`:
+
+```
+run ledger schema is newer than this binary: on disk 18, this binary writes 17
+```
+
+A daemon that opened the ledger before the migration keeps running, and fails at its next restart.
+The updater cannot repair this: it opens the ledger before it looks for a release, so a newer release
+does not reach the host by itself.
+
+**1. Stop the jobs.** This ends whatever the daemon is running, open terminals included. If it is
+still up, let its runs finish first; this lists them:
+
+```sh
+sqlite3 ~/.shuttle/runs.db "SELECT id, agent, status FROM runs WHERE status IN ('claimed','running')"
+```
+
+Then, the updater first and the watchdog before the daemon it revives:
+
+```sh
+launchctl bootout gui/$(id -u)/com.shuttle.updater
+launchctl bootout gui/$(id -u)/com.shuttle.export
+launchctl bootout gui/$(id -u)/com.shuttle.daemon-watchdog
+launchctl bootout gui/$(id -u)/com.shuttle.daemon
+```
+
+A job that is not installed, as `com.shuttle.export` may not be, prints an error and changes nothing.
+
+**2. Back up the ledger as it is.** `VACUUM INTO` reads through the WAL, which a plain copy of
+`runs.db` misses:
+
+```sh
+mkdir -p ~/.shuttle/backups
+sqlite3 ~/.shuttle/runs.db "VACUUM INTO '$HOME/.shuttle/backups/runs.db.migrated'"
+```
+
+It refuses a file that already exists. The updater never prunes one of this name.
+
+**3. Take the first of these that applies.**
+
+- **Install a build that reads the schema.** Nothing is lost. A tag's schema is in its source:
+
+  ```sh
+  git show v0.8.0:internal/ledger/schema.go | grep 'const schemaVersion'
+  ```
+
+  Where the latest release's is at least the ledger's, check out that tag, run `make install`, and go
+  to step 4: the updater then replaces that dev build with the release. Where no release's is, run
+  `make install` from the commit that migrated the ledger and start only the daemon and watchdog, as
+  step 4 says. `make install` skips [the client check](#the-client-check).
+
+- **Reverse the migration by hand,** only where every migration since the installed release did
+  nothing but create tables, and those tables are empty. `git diff v0.7.0 -- internal/ledger/`, with
+  the installed release's tag, shows what they did. One that drops, rewrites or adds to an existing
+  table is not reversed this way. Schema 18 only created `weft_clients`, so on 2026-12-28, with this
+  printing 0:
+
+  ```sh
+  sqlite3 ~/.shuttle/runs.db "SELECT count(*) FROM weft_clients"
+  ```
+
+  the way back to 17 was:
+
+  ```sh
+  sqlite3 -bail ~/.shuttle/runs.db "BEGIN IMMEDIATE; DROP TABLE weft_clients; UPDATE schema_meta SET value='17' WHERE key='schema_version'; COMMIT;"
+  ```
+
+- **Restore a backup from before the migration.** Everything the ledger recorded since the backup is
+  lost: runs and their costs, queue entries, answers, pauses. The updater's are
+  `~/.shuttle/backups/runs.db.<stamp>.pre-<tag>`, taken only when it installs a release, so the newest
+  is as old as the last update. Where `export.destination` is set, `runs.db` there is a daily copy and
+  may be newer; the next export replaces it. Check that the installed release reads the one you pick,
+  which it does at its own schema or an older one:
+
+  ```sh
+  sqlite3 <backup> "SELECT value FROM schema_meta WHERE key='schema_version'"
+  ```
+
+  Then remove the old sidecars with the ledger they belong to, since SQLite can apply a leftover
+  `-wal` to the restored file:
+
+  ```sh
+  rm -f ~/.shuttle/runs.db-wal ~/.shuttle/runs.db-shm
+  cp <backup> ~/.shuttle/runs.db
+  ```
+
+  An updater's backup was taken with dispatch paused for that update. The updater's first poll lifts
+  the pause.
+
+**4. Start the jobs.** With `SHUTTLE_HOME` unset, `~/.local/bin/shuttle install daemon` starts all of
+them. For a build no release matches yet, start these two alone, and boot the updater out again if a
+login brings it back:
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.shuttle.daemon.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.shuttle.daemon-watchdog.plist
+```
+
+`shuttle status` then reads the ledger and shows the daemon running.
