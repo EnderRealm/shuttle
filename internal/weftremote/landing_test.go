@@ -1518,6 +1518,13 @@ func TestUngradedLandingRunsDoNotStayPending(t *testing.T) {
 	for _, id := range []string{failing, stopped} {
 		h.ticket(id, ticket.StatusReady, 2)
 	}
+	// Each of the two runs' settlements dispatches after its reap commits,
+	// which is all waitReaped sees.
+	settle, settled := h.service.segments.settled, make(chan string, 2)
+	h.service.segments.settled = func(runID string) {
+		settle(runID)
+		settled <- runID
+	}
 	// A Claude credential that cannot be read fails the preflight.
 	findKey := h.service.segments.findKey
 	h.service.segments.findKey = func(item string) (string, error) { return "", fmt.Errorf("keychain item %q: not found", item) }
@@ -1526,6 +1533,10 @@ func TestUngradedLandingRunsDoNotStayPending(t *testing.T) {
 	if failed.Segments[0].Failure.String != failure.Preflight || failed.SettlementState != ledger.WeftSettlementNone ||
 		failed.SettlementDetail.String != "the run ended before it was graded, so nothing lands" {
 		t.Fatalf("preflight-failed run = %+v", failed)
+	}
+	// A dispatch still to come would claim the next entry once the host resumes.
+	if runID := <-settled; runID != failed.ID {
+		t.Fatalf("run %s settled, want %s", runID, failed.ID)
 	}
 
 	if err := h.store.Pause(ledger.WeftAgent); err != nil {
