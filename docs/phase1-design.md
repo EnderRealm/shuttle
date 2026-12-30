@@ -62,7 +62,7 @@ shuttle/
   agents/daily/agent.json        its manifest
   docs/                          this document, then the phase 2 one
   .loom-project                  "shuttle"
-  .weft.json                     anchors: go build ./..., go vet ./..., go test ./...
+  .weft.json                     anchors: go build ./..., go vet ./..., go test ./...; siblings: weft, warp
 ```
 
 Direct dependencies, deliberately few: `github.com/spf13/cobra`, `modernc.org/sqlite`
