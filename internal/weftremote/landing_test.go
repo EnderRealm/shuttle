@@ -1365,6 +1365,10 @@ func TestLegacyArchiveImportIsHistoryOnly(t *testing.T) {
 		len(run["stages"].([]any)) != 2 || len(run["segments"].([]any)) != 0 || run["settlement"].(map[string]any)["commit"] != "30627f175a6c864cb28dcdd9e9e482be38600db6" {
 		t.Fatalf("archived run = %v", run)
 	}
+	// The legacy app installed nothing: its landing is the three steps.
+	if got := settledSteps(run); !reflect.DeepEqual(got, ledger.WeftLandSteps) {
+		t.Fatalf("archived run's steps = %v, want %v", got, ledger.WeftLandSteps)
+	}
 	revision := int64(run["revision"].(float64))
 	for _, refusal := range []struct{ command, body, code string }{
 		{"stop", revisionBody(revision), "run_over"},

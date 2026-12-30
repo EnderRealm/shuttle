@@ -33,6 +33,7 @@ const (
 
 	WeftStepFastForward = "fast_forward"
 	WeftStepPush        = "push"
+	WeftStepInstall     = "install"
 	WeftStepMarkDone    = "mark_done"
 
 	WeftActionLandingUnsettled = "landing_unsettled"
@@ -46,9 +47,17 @@ const (
 	weftPipelineKinds = `('launch','answer','resume')`
 )
 
-// WeftLandSteps are the landing's external steps, in the only order they may
-// be taken (§7.2).
-var WeftLandSteps = []string{WeftStepFastForward, WeftStepPush, WeftStepMarkDone}
+// WeftLandSteps are the external steps every landing takes, in the only order
+// they may be taken, and WeftInstallLandSteps those of one that owes an
+// install (§7.2). Which a run's landing is, landStepsTx says.
+var (
+	WeftLandSteps        = []string{WeftStepFastForward, WeftStepPush, WeftStepMarkDone}
+	WeftInstallLandSteps = []string{WeftStepFastForward, WeftStepPush, WeftStepInstall, WeftStepMarkDone}
+)
+
+// WeftInstallNotRequired is a reconcile's reading of a landing that has no
+// install step: no state of one, so it is never a land-step row (§7.4).
+const WeftInstallNotRequired = "not_required"
 
 // WeftLandStep is one external step as the host recorded it: its intent, the
 // acknowledgement, the worker's result and what a reconcile observed.
@@ -82,7 +91,7 @@ type WeftLanding struct {
 func loadLandSteps(q querier, runID string) ([]WeftLandStep, error) {
 	rows, err := q.Query(`SELECT step,intent_at,acked_at,result,result_at,observed,detail,result_segment,observed_segment
 		FROM weft_land_steps
-		WHERE run_id=? ORDER BY CASE step WHEN 'fast_forward' THEN 1 WHEN 'push' THEN 2 ELSE 3 END`, runID)
+		WHERE run_id=? ORDER BY CASE step WHEN 'fast_forward' THEN 1 WHEN 'push' THEN 2 WHEN 'install' THEN 3 ELSE 4 END`, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -108,9 +117,28 @@ func stepOf(steps []WeftLandStep, step string) *WeftLandStep {
 	return nil
 }
 
-// firstUndone is the first step whose effect the host has no record of.
-func firstUndone(steps []WeftLandStep) string {
-	for _, step := range WeftLandSteps {
+// landStepsTx are the steps the run's landing takes. The worker says nothing
+// ahead of a landing that it owes an install, so the host knows one by what it
+// recorded: an install step, or a reconcile of the finished run that last
+// observed the step as anything but not_required.
+func landStepsTx(tx *sql.Tx, runID string) ([]string, error) {
+	var owed bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM weft_land_steps WHERE run_id=?1 AND step=?2) OR COALESCE(
+		(SELECT observed_install<>?3 FROM weft_segments WHERE run_id=?1 AND observed_outcome='finished'
+		AND observed_install IS NOT NULL ORDER BY segment DESC LIMIT 1),0)`,
+		runID, WeftStepInstall, WeftInstallNotRequired).Scan(&owed); err != nil {
+		return nil, err
+	}
+	if owed {
+		return WeftInstallLandSteps, nil
+	}
+	return WeftLandSteps, nil
+}
+
+// firstUndone is the first of the landing's steps, order, whose effect the
+// host has no record of.
+func firstUndone(order []string, steps []WeftLandStep) string {
+	for _, step := range order {
 		if !stepOf(steps, step).Done() {
 			return step
 		}
@@ -160,18 +188,18 @@ type segmentState struct {
 	land, observed             bool
 	workerRunID, terminal, dir sql.NullString
 	observedOutcome            sql.NullString
-	// observedSteps is a reconcile's reading of each step, in WeftLandSteps'
-	// order.
-	observedSteps [3]sql.NullString
+	// observedSteps is a reconcile's reading of each step, in
+	// WeftInstallLandSteps' order.
+	observedSteps [4]sql.NullString
 }
 
 func segmentStateTx(tx *sql.Tx, runID string, segment int) (*segmentState, error) {
 	seg := &segmentState{segment: segment}
 	err := tx.QueryRow(`SELECT s.ledger_run_id,s.kind,s.land,s.worker_run_id,s.terminal,r.run_dir,s.observed,s.observed_outcome,
-		s.observed_fast_forward,s.observed_push,s.observed_mark_done
+		s.observed_fast_forward,s.observed_push,s.observed_install,s.observed_mark_done
 		FROM weft_segments s JOIN runs r ON r.id=s.ledger_run_id WHERE s.run_id=? AND s.segment=?`, runID, segment).
 		Scan(&seg.ledgerID, &seg.kind, &seg.land, &seg.workerRunID, &seg.terminal, &seg.dir, &seg.observed, &seg.observedOutcome,
-			&seg.observedSteps[0], &seg.observedSteps[1], &seg.observedSteps[2])
+			&seg.observedSteps[0], &seg.observedSteps[1], &seg.observedSteps[2], &seg.observedSteps[3])
 	return seg, err
 }
 
@@ -222,6 +250,16 @@ func (s *Store) RecordWeftSummarized(runID string, summary json.RawMessage) erro
 	})
 }
 
+// RecordWeftHandoff records the document a segment handed over ahead of its
+// finished grade (§8.5), in place of any an earlier one left. The run serves
+// it once it is graded, so the grade's event announces it.
+func (s *Store) RecordWeftHandoff(runID string, handoff json.RawMessage) error {
+	return s.withTx(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE weft_runs SET handoff=? WHERE id=?`, string(handoff), runID)
+		return err
+	})
+}
+
 // landEvidenceTx is what one segment itself established about each step:
 // a result of done it reported, or — a reconcile — an observation of done it
 // made. Another segment's record is history and never evidence: a reconcile's
@@ -253,7 +291,8 @@ func landEvidenceTx(tx *sql.Tx, runID string, segment int) (map[string]bool, err
 // step follows its run's finished grade; a reconcile's follows its own
 // observation of a finished grade. Either way every step before it must be
 // done on the segment's own evidence (landEvidenceTx), and a step that
-// evidence shows done is never intended again; an intent that breaks this is
+// evidence shows done is never intended again, and a landing segment that
+// intended mark_done takes no install after it. An intent that breaks this is
 // refused, and the segment fails. An intent that keeps it is acknowledged
 // unless an operator stopped the landing (§6.6); acked is what was recorded.
 func (s *Store) RecordWeftLandIntent(runID string, segment int, step, branch, commit, base, intentAt string) (acked bool, err error) {
@@ -284,16 +323,26 @@ func (s *Store) RecordWeftLandIntent(runID string, segment int, step, branch, co
 		if err != nil {
 			return err
 		}
-		i := slices.Index(WeftLandSteps, step)
+		order, err := landStepsTx(tx, runID)
+		if err != nil {
+			return err
+		}
+		i := slices.Index(WeftInstallLandSteps, step)
 		if i < 0 {
 			return fmt.Errorf("land_intent names no landing step")
 		}
-		for _, earlier := range WeftLandSteps[:i] {
-			if !done[earlier] {
+		for _, earlier := range WeftInstallLandSteps[:i] {
+			if slices.Contains(order, earlier) && !done[earlier] {
 				return fmt.Errorf("land_intent %s before %s was done", step, earlier)
 			}
 		}
+		steps, err := loadLandSteps(tx, runID)
+		if err != nil {
+			return err
+		}
 		switch {
+		case step == WeftStepInstall && seg.kind != WeftSegmentReconcile && stepOf(steps, WeftStepMarkDone) != nil:
+			return fmt.Errorf("land_intent %s after the segment intended %s", step, WeftStepMarkDone)
 		case done[step]:
 			return fmt.Errorf("land_intent %s, which is already done", step)
 		case seg.kind == WeftSegmentReconcile && seg.observedSteps[i].String != "not_done":
@@ -375,7 +424,11 @@ func checkLandingTx(tx *sql.Tx, runID string, segment int, l WeftLanding) error 
 	}
 	switch l.State {
 	case WeftSettlementLanded:
-		for _, step := range WeftLandSteps {
+		order, err := landStepsTx(tx, runID)
+		if err != nil {
+			return err
+		}
+		for _, step := range order {
 			if !done[step] {
 				return fmt.Errorf("landing reported landed with %s not done", step)
 			}
@@ -400,7 +453,7 @@ func (l WeftLanding) Check() error {
 			return fmt.Errorf("a landed landing names its branch and commit and no step or reason")
 		}
 	case WeftSettlementNotLanded:
-		if !slices.Contains(WeftLandSteps, l.Step) ||
+		if !slices.Contains(WeftInstallLandSteps, l.Step) ||
 			!slices.Contains([]string{WeftLandRefused, WeftLandFailed, WeftLandStopped, WeftLandUnreconciled}, l.Reason) {
 			return fmt.Errorf("a landing that did not land names its step and reason")
 		}
@@ -469,9 +522,10 @@ func (s *Store) RecordWeftLanding(runID string, segment int, l WeftLanding) erro
 	})
 }
 
-// WeftObserved is a reconcile's reading of each step (§7.4).
+// WeftObserved is a reconcile's reading of each step (§7.4). Install is ""
+// from one that was not asked for that step.
 type WeftObserved struct {
-	FastForward, Push, MarkDone string
+	FastForward, Push, Install, MarkDone string
 }
 
 // RecordWeftObserved records a reconcile's reading — the outcome it read,
@@ -488,20 +542,23 @@ func (s *Store) RecordWeftObserved(runID string, segment int, outcome string, o 
 			return err
 		}
 		if _, err := tx.Exec(`UPDATE weft_segments SET observed=1,observed_outcome=?,observed_fast_forward=?,observed_push=?,
-			observed_mark_done=? WHERE run_id=? AND segment=?`,
-			nullString(outcome), o.FastForward, o.Push, o.MarkDone, runID, segment); err != nil {
+			observed_install=?,observed_mark_done=? WHERE run_id=? AND segment=?`,
+			nullString(outcome), o.FastForward, o.Push, nullString(o.Install), o.MarkDone, runID, segment); err != nil {
 			return err
 		}
 		if outcome == "finished" {
-			for i, value := range []string{o.FastForward, o.Push, o.MarkDone} {
+			for i, value := range []string{o.FastForward, o.Push, o.Install, o.MarkDone} {
+				if value == "" || value == WeftInstallNotRequired {
+					continue
+				}
 				res, err := tx.Exec(`UPDATE weft_land_steps SET observed=?,observed_segment=? WHERE run_id=? AND step=?`,
-					value, segment, runID, WeftLandSteps[i])
+					value, segment, runID, WeftInstallLandSteps[i])
 				if err != nil {
 					return err
 				}
 				if n, _ := res.RowsAffected(); n == 0 && value == "done" {
 					if _, err := tx.Exec(`INSERT INTO weft_land_steps(run_id,step,intent_at,observed,observed_segment) VALUES(?,?,?,?,?)`,
-						runID, WeftLandSteps[i], observedAt, value, segment); err != nil {
+						runID, WeftInstallLandSteps[i], observedAt, value, segment); err != nil {
 						return err
 					}
 				}
@@ -819,9 +876,13 @@ func lostReconcileTx(tx *sql.Tx, runID string, observed sql.NullString, detail, 
 	if err != nil {
 		return err
 	}
+	order, err := landStepsTx(tx, runID)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE weft_runs SET phase=?,settlement_state=?,settlement_step=?,settlement_reason=?,
 		settlement_detail=?,ended_at=COALESCE(ended_at,?),updated_at=?,revision=revision+1 WHERE id=?`,
-		WeftPhaseEnded, WeftSettlementNotLanded, firstUndone(steps), WeftLandUnreconciled, detail, stamp, stamp, runID); err != nil {
+		WeftPhaseEnded, WeftSettlementNotLanded, firstUndone(order, steps), WeftLandUnreconciled, detail, stamp, stamp, runID); err != nil {
 		return err
 	}
 	if err := reviewedCommitTx(tx, runID); err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,10 @@ import (
 // workerCommandsFixture is weft's fixture of what the host writes to a worker:
 // it matches the event fixtures' names and holds none.
 const workerCommandsFixture = "worker-commands.ndjson"
+
+// extensionFixtures is the directory, beside weft's other fixtures, of what a
+// worker sends a host that asked for its extensions (§11.8).
+const extensionFixtures = "extensions"
 
 // WorkerCheck is what CheckWorker found: Refused, one line for each thing this
 // host cannot read, and Unchecked, one for each part that could not be read at
@@ -27,8 +32,9 @@ type WorkerCheck struct {
 // CheckWorker holds a worker binary to the supervisor's version probe, and
 // that build's weft-worker/v2 event fixtures to the rules the supervisor holds
 // a segment's events to, for a caller outside the daemon. Each fixture is a
-// file, or a directory whose worker-*.ndjson are read. What depends on the
-// launched run, the ledger or the order of events is not checked.
+// file, or a directory whose worker-*.ndjson, and those of its extensions
+// directory, are read. What depends on the launched run, the ledger or the
+// order of events is not checked.
 func CheckWorker(bin string, fixtures []string) *WorkerCheck {
 	c := &WorkerCheck{}
 	c.probe(bin)
@@ -79,14 +85,19 @@ func eventFixtures(path string) ([]string, error) {
 		}
 		return []string{path}, nil
 	}
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return nil, err
-	}
 	var paths []string
-	for _, entry := range entries {
-		if ok, _ := filepath.Match("worker-*.ndjson", entry.Name()); ok && !entry.IsDir() && entry.Name() != workerCommandsFixture {
-			paths = append(paths, filepath.Join(path, entry.Name()))
+	for _, dir := range []string{path, filepath.Join(path, extensionFixtures)} {
+		entries, err := os.ReadDir(dir)
+		if dir != path && errors.Is(err, os.ErrNotExist) {
+			continue // the fixtures of a weft from before its extensions
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if ok, _ := filepath.Match("worker-*.ndjson", entry.Name()); ok && !entry.IsDir() && entry.Name() != workerCommandsFixture {
+				paths = append(paths, filepath.Join(dir, entry.Name()))
+			}
 		}
 	}
 	if len(paths) == 0 {
@@ -172,6 +183,7 @@ var workerEvents = map[string]func() workerEvent{
 	"liveness":         func() workerEvent { return &livenessEvent{} },
 	"allowance":        func() workerEvent { return &allowanceEvent{} },
 	"parked":           func() workerEvent { return &parkedEvent{} },
+	"handoff":          func() workerEvent { return &handoffEvent{} },
 	"graded":           func() workerEvent { return &gradedEvent{} },
 	"summarized":       func() workerEvent { return &summarizedEvent{} },
 	"land_intent":      func() workerEvent { return &landIntentEvent{} },

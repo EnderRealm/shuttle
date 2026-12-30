@@ -19,7 +19,7 @@ func TestSchemaSeventeenMigratesToEighteen(t *testing.T) {
 	if err := s.PutReworkRound(&ReworkRound{ID: "round-1", Report: "report-1", Note: "Why?", MadeAt: "2026-10-02T18:20:15.000Z"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range []string{`DROP TABLE weft_internal_errors`, `DROP TABLE weft_clients`, `UPDATE schema_meta SET value='17' WHERE key='schema_version'`} {
+	for _, stmt := range []string{`ALTER TABLE weft_segments DROP COLUMN observed_install`, `ALTER TABLE weft_runs DROP COLUMN handoff`, `DROP TABLE weft_internal_errors`, `DROP TABLE weft_clients`, `UPDATE schema_meta SET value='17' WHERE key='schema_version'`} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			t.Fatal(err)
 		}
@@ -30,7 +30,7 @@ func TestSchemaSeventeenMigratesToEighteen(t *testing.T) {
 	}
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "19" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "20" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	if rounds, err := s.ReworkRounds("report-1", "round-1"); err != nil || len(rounds) != 1 {

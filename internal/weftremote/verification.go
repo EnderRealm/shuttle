@@ -46,9 +46,11 @@ type nullable[T any] struct {
 	value   *T
 }
 
+// UnmarshalJSON decodes strictly itself: an outer decoder's refusal of
+// undeclared keys does not reach a type that decodes its own value.
 func (n *nullable[T]) UnmarshalJSON(data []byte) error {
 	n.present = true
-	return json.Unmarshal(data, &n.value)
+	return decodeStrict(data, &n.value)
 }
 
 func (n nullable[T]) MarshalJSON() ([]byte, error) { return json.Marshal(n.value) }

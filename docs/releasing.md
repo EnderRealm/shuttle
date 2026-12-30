@@ -154,9 +154,9 @@ weft's release builder is the intended caller. The command needs no running daem
 and writes nothing.
 
 Each argument after the worker is a file of events, one per line (or a `.json` holding one event),
-or a directory, of which every `worker-*.ndjson` at the top level is read. weft's single-event
-`.json` fixtures, `worker-parked.json` among them, are read only when named. `worker-commands.ndjson`
-is what the host writes, not the worker, and is skipped.
+or a directory, of which every `worker-*.ndjson` at the top level and in its `extensions` directory
+is read. weft's single-event `.json` fixtures, `worker-parked.json` among them, are read only when
+named. `worker-commands.ndjson` is what the host writes, not the worker, and is skipped.
 
 | Exit | Meaning |
 |---|---|
@@ -168,7 +168,9 @@ Where some of it could not be checked and the rest was refused, the exit is 3.
 
 It covers, with the daemon's own code:
 
-- the version document: its form, and every contract and capability it names;
+- the version document: its form, and every contract and capability it names. The worker is asked for
+  the extensions this shuttle takes, `install` and `handoff` (weft-service/v2 §11.8), and probed
+  again without them where it exits 64, as one that predates them does;
 - each fixture event's name, keys, types and envelope, and the values it is held to on its own, such
   as a stage's state or a verification's outcome.
 
@@ -188,6 +190,18 @@ an undeclared key, which ends the segment as a protocol failure. `min_worker_ver
 floor, so the updater does not catch a worker that is too new; `shuttle worker-check`, above, does.
 Update the host first, by `make install` too, and do not roll it back past that release while such
 a worker is installed.
+
+**Clients and the worker, for `install` and `handoff`.** A worker from
+weft/publish-verified-local-e239 or later takes the `install` step and sends a `handoff` only for a
+host that names them in `--extensions` (weft-service/v2 §11.8). A host from
+shuttle/serve-worker-s-beee or later names those the worker offers, and runs a worker that offers
+neither as before, so either may be updated first. Two things still have an order:
+
+- That worker refuses a landing segment of a project whose `.claude/work-hooks.json` declares a
+  `postPush` until the host asks for `install` and `installs.json` has the project's entry. The
+  operator writes the entries before the host is updated (weft's `docs/upgrade-runbook.md`).
+- Once the worker offers them the host serves both, so every client in use must read them first.
+  [The client check](#the-client-check) holds the release until each does.
 
 **The tk server before the host, for `rework_notes`.** A host in tk's hosted mode needs its tk
 server on a build with `clear_fields` on `ticket_edit` (ticket/create-groom-ticket-04c0) before it

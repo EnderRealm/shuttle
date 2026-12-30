@@ -142,7 +142,7 @@ func v2Run(run *ledger.WeftRun, store runReader) (map[string]any, error) {
 	case !errors.Is(err, sql.ErrNoRows):
 		return nil, err
 	}
-	return map[string]any{
+	resource := map[string]any{
 		"run_id": run.ID, "ticket": run.Ticket, "project": run.Project,
 		"repository_id": run.RepositoryID, "repo": run.Repo, "branch": run.Branch,
 		"worktree": run.Worktree, "base": nullString(run.Base), "head": nullString(run.Head),
@@ -155,7 +155,13 @@ func v2Run(run *ledger.WeftRun, store runReader) (map[string]any, error) {
 		"created_at": run.CreatedAt, "updated_at": run.UpdatedAt, "ended_at": nullString(run.EndedAt),
 		"liveness": liveness, "summary": rawJSON(run.Summary), "segments": segments, "stages": stages,
 		"question": question,
-	}, nil
+	}
+	// Only a finished run hands anything over, and any other carries no such
+	// key (§8.5).
+	if run.Handoff != nil && run.Outcome.String == "finished" {
+		resource["handoff"] = run.Handoff
+	}
+	return resource, nil
 }
 
 // v2Stage is a stage row, which carries its verification where the worker

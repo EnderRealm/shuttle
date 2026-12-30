@@ -27,6 +27,27 @@ Evidence is per segment and is not part of the state. `E(s, step)` is true when 
 `s` itself reported `land_step_result done` for the step, or `s` is a reconcile that
 observed the step `done`. Another segment's record is history and never evidence.
 
+### Steps
+
+A landing takes `fast_forward`, `push` and `mark_done`, in that order, and `install` between the
+push and `mark_done` where it **owes an install** (§7.2). Nothing tells the host ahead of a landing
+that it does, so the host knows one by its own record. A run's landing owes an install when:
+
+- the run has an `install` row in `weft_land_steps`; or
+- the last reconcile that observed the run `finished` and reported the install observed it as
+  anything but `not_required`.
+
+"Every step" and "every earlier step" below mean the steps the run's landing owes. Where no install
+is owed there are three, and `install` is never named, by a landing or by the first step not done.
+
+`install` is known only from a worker asked for it: the probe offered the extension and the segment
+was launched with `--extensions` naming it (§11.8). `observed.install` is there exactly from such a
+reconcile. `not_required` is no observation of a step: it is kept on the segment and writes no row.
+What a landing owes is read at the run's base, which never changes, so a run with an `install` row
+still owes one after a reconcile observes `not_required`. That reading is recorded, and a
+`mark_done` intent or a `landed` behind it is a protocol error.
+A legacy run imported from an archive has the three steps.
+
 ### Named states
 
 | # | State | phase | outcome | settlement | Live segment |
@@ -66,15 +87,17 @@ For segment `s` intending step `k` (index `i`), check in order:
 
 | # | Check | On failure |
 |---|---|---|
+| 0 | `k` is `install` only from a segment asked for it (§11.8). The same holds for the step a `not_landed` names | protocol error |
 | 1 | `k` is a landing step, commit = the host-recorded graded head and base = the run's base, both non-empty, no intent of `s` awaiting its result | protocol error → segment failed |
 | 2 | `s` is a landing segment: `land = 1`, `s` itself graded the run `finished`, settlement ∈ {pending, in_progress} | protocol error |
 | 2′ | `s` is a reconcile: it has observed, it observed `outcome = finished`, the host recorded a finished grade with a head and passed it as `--commit`, settlement = reconciling. A reconcile launched without `--commit` observes and takes no step (§7.4) | protocol error |
-| 3 | **every** earlier step `j < i` has `E(s, j)`. | protocol error |
+| 3 | **every** earlier step `j < i` has `E(s, j)`: for `mark_done`, `install` among them where the landing owes one | protocol error |
+| 3′ | `k` is `install` from a landing segment: `s` has not intended `mark_done`. A reconcile that *observed* the ticket landed takes the install alone (§7.4) | protocol error |
 | 4 | not `E(s, k)`: never intend a step this segment already did or saw done | protocol error |
-| 5 | reconcile only: `s` observed `k` as exactly `not_done`. `unknown` or absent is never retaken | protocol error |
+| 5 | reconcile only: `s` observed `k` as exactly `not_done`. `unknown` or absent is never retaken, so an install whose end nobody recorded waits for the operator (§7.3) | protocol error |
 | 6 | `stop = 0` | **record the intent with no ack**. The worker blocks; the stop on stdin makes it take no step and end `not_landed stopped` |
 
-Only check 6 is a non-failure refusal. Checks 1–5 are the worker breaking §7.2.
+Only check 6 is a non-failure refusal. Checks 0–5 are the worker breaking §7.2.
 
 ## 4. Resumability (one function: `weftResumableTx`, used by `AdmitResume` and `ClaimWeftResume`)
 
@@ -102,6 +125,7 @@ after the transition.
 |---|---|---|---|---|---|---|
 | 1 | A | hello with `--land` | — | settlement pending; segment `land = 1` | — | — |
 | 2 | A, stop=0 | graded finished | — | **B**: phase settling, outcome finished, head = landCommit | ack per §3 | no |
+| 2h | A / A′ | handoff | once in the segment, ahead of its grade, from a segment asked for it (§11.8); any grade but finished behind it is a protocol error | the document is kept on the run, in place of any earlier one, and served from its finished grade on (§8.5). A resume or answer claim drops it | — | — |
 | 3 | A′ (stop=1) | graded finished (buffered behind the stop) | — | **B with stop=1**: phase settling, outcome finished. The grade stands; the stop stops the landing | no (check 6) | no |
 | 4 | A / A′ | graded halted / failed / stopped | — | **T3**: settlement not_applicable "graded X" | — | per §4 (halted and failed with a null failure: no) |
 | 5 | A | operator stop | live segment | **A′**: phase ended, outcome stopped, stop=1; stop on stdin | — | yes once reaped (T3) |
@@ -111,6 +135,7 @@ after the transition.
 | 9 | B | operator stop | — | stop=1, outcome unchanged; stop on stdin. The worker finishes the step in flight and takes no other (§6.6) | no further | no |
 | 10 | B | ended landed | E(s, every step) | **T1** | — | no |
 | 11 | B | ended not_landed(k, r) | — | **T2** (pause at reap) | — | no |
+| 11i | B | ended not_landed(install, failed / unreconciled) | — | **T2**, as row 11: the pushed commit is kept in the settlement, and the retry (row 23) installs and takes `mark_done` without pushing again | — | no |
 | 11n | B | ended not_applicable | — | protocol error → segment failed, then row 12: a finished grade ends only landed or not_landed | — | no |
 | 12 | A, A′, B (settlement pending / in_progress) | worker exits / killed with no terminal event | segment `land = 1` | **C**: row `run` → `settlement`; reconcile entry dispatched in the same tx | — | no |
 | 12l | as 12 / 13, the run at its segment limit | lost landing, no reconcile can be claimed | — | held as row 22 at once: not_landed unreconciled (T2, or T2u with no grade), paused at reap | — | no |
@@ -119,6 +144,7 @@ after the transition.
 | 13p | B | `parked` | — | protocol error → segment failed, then row 12: a graded segment never parks | — | no |
 | 14 | B → T1/T2 | reap | terminal recorded | release `run` row and slot; T2 → action landing_unsettled + pause | — | no |
 | 15 | C | observed | first event | segment observed_* recorded; land-step rows only if observed `finished` (I-rows) | — | — |
+| 15i | C | observed with an install from a reconcile not asked for it, or with none from one that was | — | protocol error → reconcile failed, then row 22 / 22u | — | no |
 | 15g | C, outcome finished recorded | observed with an outcome other than `finished` | — | protocol error → reconcile failed, then row 22 (**T2** unreconciled): the host's recorded grade stands against the worker's reading | — | no |
 | 16 | C | land_intent k (reconcile) | §3 incl. 2′, 5 | settlement stays reconciling | §3 | no |
 | 17 | C | operator stop | reconcile live | stop=1; stop on stdin | no | no |
@@ -127,7 +153,7 @@ after the transition.
 | 20 | C | reconciled, observed finished, landed | E(s, every step) | **T1**; landing_unsettled cleared at reap, and a pause naming this run lifted with its repository event; a pause naming another run stands | — | no |
 | 21 | C | reconciled, observed finished, not landed | — | **T2** | — | no |
 | 21n | C, observed finished | reconciled not_applicable | — | protocol error → reconcile failed, then row 22: as row 11n, a finished grade ends only landed or not_landed | — | no |
-| 22 | C, outcome finished | reconcile lost (exit or restart) | no `reconciled` | **T2** unreconciled at the first step not done | — | no |
+| 22 | C, outcome finished | reconcile lost (exit or restart) | no `reconciled` | **T2** unreconciled at the first step not done: `install` where it is owed, one the lost reconcile observed absent or unknown included | — | no |
 | 22u | C, no grade recorded | reconcile lost (exit or restart) | no `reconciled` | if the lost reconcile observed `finished`, it is adopted (with the segment's graded mark) and the run is **T2** at the first step not done; if it observed halted / failed / stopped, the run settles as row 19 (**T3**, not_applicable, no pause); otherwise **T2u**: the host cannot tell whether the lost segment graded, so nothing is resumable, and with no graded head no retry is admitted (row 23): fresh work is the way forward | — | no |
 | 23 | T2, T2u | reconcile retry admitted | reason ∈ {failed, stopped, unreconciled}; not archived or superseded (checked again at dispatch; a fresh archive invalidates a waiting retry); the host recorded a graded head — outcome finished with head and base — else `not_reconcilable`, as a retry could only observe | **T2r**; **stop := 0** (a new attempt) | — | no |
 | 24 | T2r | retry dispatched | ignores the pause | **C** under a `maintenance` row | — | no |
@@ -140,6 +166,9 @@ after the transition.
 
 ## 6. Settled calls
 
+- A reconcile by a worker not asked for the install, over a landing that owes one, ends
+  `not_landed(mark_done, unreconciled)` with every step the host knows done (§7.4). The retry is
+  admitted, and lands once the worker takes the step.
 - A stop before the grade followed by a finished grade (row 3) lands nothing and ends
   `not_landed stopped`, which pauses the repository like every not_landed (§7.5). The host
   never contradicts the worker's `ended`.

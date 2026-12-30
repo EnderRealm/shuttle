@@ -88,6 +88,9 @@ type WeftRun struct {
 	// Liveness is the latest liveness the worker reported, as its resource
 	// (weft-service/v2 §8.3), or nil.
 	Liveness json.RawMessage
+	// Handoff is the document the run's review closed on, as its resource
+	// (weft-service/v2 §8.5), or nil.
+	Handoff json.RawMessage
 
 	Segments []WeftSegment
 	Stages   []WeftStage
@@ -396,9 +399,9 @@ func claimNextSegmentTx(tx *sql.Tx, run *WeftRun, kind, answerID string, agentUs
 	if _, err := insertWeftSegmentTx(tx, run.ID, segment, kind, answerID, agentUser, runDirRoot, now); err != nil {
 		return 0, err
 	}
-	// A new pipeline segment is a new attempt: a stop of an earlier one does
-	// not carry into it.
-	if _, err := tx.Exec(`UPDATE weft_runs SET phase=?,outcome=NULL,stopped=0,updated_at=?,ended_at=NULL,
+	// A new pipeline segment is a new attempt: neither a stop of an earlier
+	// one nor what its review handed over carries into it.
+	if _, err := tx.Exec(`UPDATE weft_runs SET phase=?,outcome=NULL,stopped=0,handoff=NULL,updated_at=?,ended_at=NULL,
 		revision=revision+1 WHERE id=?`, WeftPhaseQueued, stamp, run.ID); err != nil {
 		return 0, err
 	}
@@ -1338,7 +1341,7 @@ const weftRunColumns = `id,ticket,project,repo,branch,worktree,base,criteria,pha
 	halt_stage,halt_reason,halt_detail,head,stopped,summary,created_at,updated_at,ended_at,
 	repository_id,entry_id,origin,recorded_under,archive_id,settlement_state,settlement_step,
 	settlement_reason,settlement_detail,settlement_branch,settlement_commit,action_required,
-	action_detail,disposition,archive_ref,supersedes,superseded_by,revision,liveness`
+	action_detail,disposition,archive_ref,supersedes,superseded_by,revision,liveness,handoff`
 
 func getWeftRunTx(tx *sql.Tx, id string) (*WeftRun, error) {
 	return scanWeftRun(tx.QueryRow(`SELECT `+weftRunColumns+` FROM weft_runs WHERE id=?`, id))
@@ -1346,19 +1349,22 @@ func getWeftRunTx(tx *sql.Tx, id string) (*WeftRun, error) {
 
 func scanWeftRun(sc scanner) (*WeftRun, error) {
 	var run WeftRun
-	var summary, liveness sql.NullString
+	var summary, liveness, handoff sql.NullString
 	err := sc.Scan(&run.ID, &run.Ticket, &run.Project, &run.Repo, &run.Branch, &run.Worktree,
 		&run.Base, &run.Criteria, &run.Phase, &run.Outcome, &run.HaltStage, &run.HaltReason,
 		&run.HaltDetail, &run.Head, &run.Stopped, &summary, &run.CreatedAt, &run.UpdatedAt, &run.EndedAt,
 		&run.RepositoryID, &run.EntryID, &run.Origin, &run.RecordedUnder, &run.ArchiveID,
 		&run.SettlementState, &run.SettlementStep, &run.SettlementReason, &run.SettlementDetail,
 		&run.SettlementBranch, &run.SettlementCommit, &run.ActionRequired, &run.ActionDetail,
-		&run.Disposition, &run.ArchiveRef, &run.Supersedes, &run.SupersededBy, &run.Revision, &liveness)
+		&run.Disposition, &run.ArchiveRef, &run.Supersedes, &run.SupersededBy, &run.Revision, &liveness, &handoff)
 	if summary.Valid {
 		run.Summary = json.RawMessage(summary.String)
 	}
 	if liveness.Valid {
 		run.Liveness = json.RawMessage(liveness.String)
+	}
+	if handoff.Valid {
+		run.Handoff = json.RawMessage(handoff.String)
 	}
 	return &run, err
 }

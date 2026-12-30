@@ -32,7 +32,9 @@ import (
 )
 
 // v2WorkerScript is a fixture weft-worker/v2 worker. version prints the
-// control directory's version.json; allowance-probe prints probe.json, or
+// control directory's version.json, and with --extensions extensions.json, or
+// exits 64 as a worker that predates the flag where there is none, each probe
+// recorded in version.log; allowance-probe prints probe.json, or
 // hangs while probe.hang exists; a segment — of any kind — replays the ndjson
 // written for its ticket and segment, holding at each @HOLD@ line until
 // released, reading one command from stdin at each @ACK@ line into
@@ -43,7 +45,13 @@ import (
 const v2WorkerScript = `#!/bin/sh
 control=CONTROL
 case "$1" in
-  version) cat "$control/version.json"; exit 0 ;;
+  version)
+    printf '%s\n' "$*" >> "$control/version.log"
+    case "$*" in
+      *--extensions*) [ -f "$control/extensions.json" ] || exit 64; cat "$control/extensions.json" ;;
+      *) cat "$control/version.json" ;;
+    esac
+    exit 0 ;;
   allowance-probe)
     printf '%s\n' "$*" >> "$control/probe.log"
     printf '%s' "$$" > "$control/probe.pid"
@@ -289,7 +297,8 @@ func runShapeOf(t *testing.T) *shape {
 	stalled["run"].(map[string]any)["liveness"] = fixtureEvents(t, "events.sse")["liveness"][0].(map[string]any)["liveness"]
 	return learn(decode(t, fixtureBytes(t, "run.json")), decode(t, fixtureBytes(t, "run-landed.json")),
 		decode(t, fixtureBytes(t, "run-not-landed.json")), decode(t, fixtureBytes(t, "run-stale-base.json")),
-		decode(t, fixtureBytes(t, "run-stopped.json")), decode(t, fixtureBytes(t, "run-halted.json")), stalled)
+		decode(t, fixtureBytes(t, "run-stopped.json")), decode(t, fixtureBytes(t, "run-halted.json")),
+		decode(t, fixtureBytes(t, "run-handoff.json")), stalled)
 }
 
 // stateSamples are events.sse's and events-reset.sse's events, with a stage

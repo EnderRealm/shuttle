@@ -44,6 +44,8 @@ type segmentStream struct {
 	// summarized is whether a summary followed a graded that carried none;
 	// intended is whether any land_intent was read.
 	summarized, intended bool
+	// handed is whether a handoff was read.
+	handed bool
 	// stage is the last stage reported, for diagnostics.
 	stage  string
 	chunks map[ledger.WeftAttempt]int
@@ -157,7 +159,8 @@ func (r *segmentStream) v1Handlers() map[string]eventHandler {
 func (r *segmentStream) v2Handlers() map[string]eventHandler {
 	handlers := map[string]eventHandler{
 		"hello": r.helloV2, "stage": r.stageV2, "output": r.output, "liveness": r.liveness,
-		"allowance": r.allowance, "parked": r.parked, "graded": r.gradedEvent, "summarized": r.summarizedEvent, "ended": r.endedV2,
+		"allowance": r.allowance, "parked": r.parked, "handoff": r.handoffEvent, "graded": r.gradedEvent,
+		"summarized": r.summarizedEvent, "ended": r.endedV2,
 		"land_intent": r.unlanded("land_intent"), "land_step_result": r.unlanded("land_step_result"),
 	}
 	if r.land {
@@ -591,6 +594,9 @@ func (r *segmentStream) gradedEvent(line []byte) error {
 	}
 	if err := event.check(); err != nil {
 		return err
+	}
+	if r.handed && event.Outcome != "finished" {
+		return fmt.Errorf("graded %s after a handoff, which only a finished run sends", event.Outcome)
 	}
 	r.graded, r.landCommit = &event, text(event.Head)
 	if !r.land && rawJSON(event.Summary) != nil {

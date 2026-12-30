@@ -33,7 +33,9 @@ package ledger
 // schemaVersion 18: the Weft clients that connect and the build each last
 // reported (weft-service/v2 §4.4).
 // schemaVersion 19: the internal errors the weft service answered with.
-const schemaVersion = 19
+// schemaVersion 20: hosted delivery — what a reconcile observed of a landing's
+// install, and the handoff a run's review closed on (weft-service/v2 §7.2, §8.5).
+const schemaVersion = 20
 
 // schemaSQL is the schema-2 DDL: §6 plus weft-remote/v1. IF NOT EXISTS
 // throughout because migrate applies it to a fresh database and to a schema-2
@@ -476,6 +478,16 @@ CREATE TABLE weft_clients (
 // removed by the next one recorded.
 const weftInternalErrorsSQL = `
 CREATE TABLE weft_internal_errors (at TEXT NOT NULL, route TEXT NOT NULL, reason TEXT NOT NULL);
+`
+
+// weftDeliverySQL is schema 20: weft_segments.observed_install, a reconcile's
+// reading of the install step, not_required included, NULL where the segment
+// was not asked for it (§7.4); and weft_runs.handoff, the document a run's
+// review closed on as the JSON object the contract serves (§8.5), NULL for a
+// run that reported none.
+const weftDeliverySQL = `
+ALTER TABLE weft_segments ADD COLUMN observed_install TEXT;
+ALTER TABLE weft_runs ADD COLUMN handoff TEXT;
 `
 
 // weftAgentUIDBackfillKey is the schema_meta row the migration to schema 12

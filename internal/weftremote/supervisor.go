@@ -550,7 +550,8 @@ func (s *Supervisor) runSegment(runID string) ([]string, error) {
 // preparePipeline is a launch, answer or resume segment's preflight: the
 // segment's agent user and a worker that can launch as it, a worktree that
 // user can reach, the answer file written, --land passed while the worker
-// can land (§7.1), and a trial run's environment (§11.7).
+// can land (§7.1), the extensions it offers asked for (§11.8), and a trial
+// run's environment (§11.7).
 func (s *Supervisor) preparePipeline(run *ledger.WeftRun, segment ledger.WeftSegment, runDir string) (*launch, error) {
 	if !segment.AgentUser.Valid {
 		return nil, fmt.Errorf("segment %d holds no agent user: it was claimed before hosted segments ran as agent users", segment.Segment)
@@ -587,7 +588,7 @@ func (s *Supervisor) preparePipeline(run *ledger.WeftRun, segment ledger.WeftSeg
 	if err != nil {
 		return nil, err
 	}
-	l.argv = s.argv(run, segment, l.contract, answerPath, l.land, l.trial)
+	l.argv = append(s.argv(run, segment, l.contract, answerPath, l.land, l.trial), l.worker.extensionArgs()...)
 	l.env = s.environ(homeDir, runDir, oauthToken)
 	return l, nil
 }
@@ -644,6 +645,7 @@ func (s *Supervisor) prepareMaintenance(run *ledger.WeftRun, segment ledger.Weft
 			}
 			l.argv = append(l.argv, "--tk-store-root", trial.TKStoreRoot)
 		}
+		l.argv = append(l.argv, l.worker.extensionArgs()...)
 	case ledger.WeftSegmentArchive:
 		s.stateMu.RLock()
 		head, err := s.store.WeftArchiveHead(run.ID)

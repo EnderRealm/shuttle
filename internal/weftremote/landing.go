@@ -35,7 +35,7 @@ type landIntentEvent struct {
 }
 
 func (e *landIntentEvent) check() error {
-	if !slices.Contains(ledger.WeftLandSteps, e.Step) {
+	if !slices.Contains(ledger.WeftInstallLandSteps, e.Step) {
 		return fmt.Errorf("land_intent names no landing step")
 	}
 	return nil
@@ -51,7 +51,7 @@ type landStepResultEvent struct {
 }
 
 func (e *landStepResultEvent) check() error {
-	if !slices.Contains(ledger.WeftLandSteps, e.Step) {
+	if !slices.Contains(ledger.WeftInstallLandSteps, e.Step) {
 		return fmt.Errorf("land_step_result names no landing step")
 	}
 	if !oneOf(e.Result, "done", "refused", "failed") {
@@ -60,15 +60,18 @@ func (e *landStepResultEvent) check() error {
 	return nil
 }
 
+// observedEvent's Install is there exactly from a reconcile asked for that
+// step (§7.4).
 type observedEvent struct {
 	envelope
-	Outcome     *string `json:"outcome"`
-	Branch      *string `json:"branch"`
-	Commit      *string `json:"commit"`
-	FastForward string  `json:"fast_forward"`
-	Push        string  `json:"push"`
-	MarkDone    string  `json:"mark_done"`
-	Detail      *string `json:"detail"`
+	Outcome     *string          `json:"outcome"`
+	Branch      *string          `json:"branch"`
+	Commit      *string          `json:"commit"`
+	FastForward string           `json:"fast_forward"`
+	Push        string           `json:"push"`
+	Install     nullable[string] `json:"install"`
+	MarkDone    string           `json:"mark_done"`
+	Detail      *string          `json:"detail"`
 }
 
 func (e *observedEvent) check() error {
@@ -78,6 +81,8 @@ func (e *observedEvent) check() error {
 	case !oneOf(e.FastForward, "done", "not_done") || !oneOf(e.Push, "done", "not_done", "unknown") ||
 		!oneOf(e.MarkDone, "done", "not_done", "unknown"):
 		return fmt.Errorf("observed reports a step as other than done, not_done or unknown")
+	case e.Install.present && !oneOf(text(e.Install.value), "done", "not_done", "unknown", ledger.WeftInstallNotRequired):
+		return fmt.Errorf("observed reports the install as other than done, not_done, unknown or %s", ledger.WeftInstallNotRequired)
 	}
 	return nil
 }
@@ -154,6 +159,15 @@ func (r *segmentStream) landEnvelope(e envelope) error {
 	return r.afterHello(e.Event)
 }
 
+// unasked refuses the install step, on event, from a worker this host did not
+// ask for it (§11.8).
+func (r *segmentStream) unasked(event, step string) error {
+	if step == ledger.WeftStepInstall && !r.worker.has(extensionInstall) {
+		return fmt.Errorf("%s names the install step from a segment launched without %s %s", event, extensionsFlag, extensionInstall)
+	}
+	return nil
+}
+
 // landIntent is §7.2: the intent is recorded durably, then acknowledged on
 // stdin. Whether it may be — the step order, the grade or observation it
 // follows, the segment's own evidence, an operator's stop — is decided in one
@@ -168,6 +182,9 @@ func (r *segmentStream) landIntent(line []byte) error {
 		return err
 	}
 	if err := event.check(); err != nil {
+		return err
+	}
+	if err := r.unasked("land_intent", event.Step); err != nil {
 		return err
 	}
 	switch {
@@ -232,6 +249,9 @@ func (r *segmentStream) landStepResult(line []byte) error {
 // recordLanding records a landing segment's ended landing: what it landed is
 // the graded head, and a landing step still awaiting its result was not done.
 func (r *segmentStream) recordLanding(l ledger.WeftLanding) error {
+	if err := r.unasked("ended", l.Step); err != nil {
+		return err
+	}
 	if l.State == ledger.WeftSettlementLanded && l.Commit != r.landCommit {
 		return fmt.Errorf("ended lands a commit other than the graded head")
 	}
@@ -270,6 +290,8 @@ func (r *segmentStream) observedEvent(line []byte) error {
 		return err
 	}
 	switch {
+	case event.Install.present != r.worker.has(extensionInstall):
+		return fmt.Errorf("observed must report the install exactly when the reconcile was launched with %s %s", extensionsFlag, extensionInstall)
 	case r.landCommit != "" && event.Commit != nil && *event.Commit != r.landCommit:
 		return fmt.Errorf("observed names a commit other than the graded head")
 	case r.landCommit != "" && text(event.Outcome) != "finished":
@@ -278,15 +300,19 @@ func (r *segmentStream) observedEvent(line []byte) error {
 	}
 	r.s.stateMu.Lock()
 	err := r.s.store.RecordWeftObserved(r.run.ID, r.segment.Segment, text(event.Outcome), ledger.WeftObserved{
-		FastForward: event.FastForward, Push: event.Push, MarkDone: event.MarkDone,
+		FastForward: event.FastForward, Push: event.Push, Install: text(event.Install.value), MarkDone: event.MarkDone,
 	}, event.TS)
 	r.s.stateMu.Unlock()
 	if err != nil {
 		return err
 	}
 	r.observed = &event
-	r.s.log.Printf("weft reconcile %s: observed fast_forward %s, push %s, mark_done %s", r.ids(),
-		event.FastForward, event.Push, event.MarkDone)
+	install := ""
+	if event.Install.present {
+		install = ", install " + text(event.Install.value)
+	}
+	r.s.log.Printf("weft reconcile %s: observed fast_forward %s, push %s%s, mark_done %s", r.ids(),
+		event.FastForward, event.Push, install, event.MarkDone)
 	return nil
 }
 
@@ -302,6 +328,9 @@ func (r *segmentStream) reconciled(line []byte) error {
 		return fmt.Errorf("reconciled before observed")
 	}
 	l := event.Landing.landing()
+	if err := r.unasked("reconciled", l.Step); err != nil {
+		return err
+	}
 	if l.State == ledger.WeftSettlementLanded && l.Commit != r.landCommit {
 		return fmt.Errorf("reconciled lands a commit other than the graded head")
 	}

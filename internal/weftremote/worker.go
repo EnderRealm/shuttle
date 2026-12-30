@@ -28,6 +28,22 @@ var workerCapabilities = []string{
 	"stale_base_check", "trial_environment", "agent_user",
 }
 
+// What a worker sends beyond the base contract it sends only to a host that
+// names it with extensionsFlag, and lists in its capabilities only then
+// (§11.8): install is the landing's install step, handoff the handoff event.
+const (
+	extensionsFlag   = "--extensions"
+	extensionInstall = "install"
+	extensionHandoff = "handoff"
+)
+
+// workerExtensions are the extensions this host takes, in the order a worker
+// lists them.
+var workerExtensions = []string{extensionInstall, extensionHandoff}
+
+// exitUsage is a worker's exit for an argument it does not know.
+const exitUsage = 64
+
 // The bounds every probe of worker_bin runs under: a probe that outlives its
 // timeout is killed by process group, and stdout past the cap is discarded
 // and fails the probe.
@@ -71,6 +87,21 @@ func (w *workerInfo) speaks(contract string) bool {
 
 func (w *workerInfo) has(capability string) bool {
 	return w.speaks(WorkerContractV2) && slices.Contains(w.Capabilities, capability)
+}
+
+// extensionArgs asks the worker for the extensions its probe offered: none
+// for one that predates the flag, which would exit on it.
+func (w *workerInfo) extensionArgs() []string {
+	var offered []string
+	for _, extension := range workerExtensions {
+		if w.has(extension) {
+			offered = append(offered, extension)
+		}
+	}
+	if offered == nil {
+		return nil
+	}
+	return []string{extensionsFlag, strings.Join(offered, ",")}
 }
 
 // refreshWorker returns what worker_bin speaks, probing it again when its
@@ -138,10 +169,19 @@ func ProbeWorker(bin string) (version string, contracts, capabilities []string, 
 	return info.Version, info.Contracts, info.Capabilities, info.Failure
 }
 
-// probeWorker runs `weft-worker version --json` and reads worker-version.json
-// strictly. A v1-only worker exits 64 on the unknown subcommand.
+// probeWorker runs `weft-worker version --json`, naming the extensions this
+// host takes, and reads worker-version.json strictly. A worker that predates
+// extensions exits 64 on the flag, so that exit alone is probed again without
+// it: any other failure says nothing of what the worker takes. A v1-only
+// worker exits 64 on the unknown subcommand either way.
 func probeWorker(bin string) *workerInfo {
-	out, failure, answered := runProbe(bin, []string{"version", "--json"}, workerProbeTimeout)
+	capabilities := slices.Concat(workerCapabilities, workerExtensions)
+	out, failure, answered, exit := runProbe(bin,
+		[]string{"version", "--json", extensionsFlag, strings.Join(workerExtensions, ",")}, workerProbeTimeout)
+	if exit == exitUsage {
+		capabilities = workerCapabilities
+		out, failure, answered, _ = runProbe(bin, []string{"version", "--json"}, workerProbeTimeout)
+	}
 	if failure != "" {
 		return &workerInfo{Failure: failure, unanswered: !answered}
 	}
@@ -169,7 +209,7 @@ func probeWorker(bin string) *workerInfo {
 		}
 	}
 	for i, c := range doc.Capabilities {
-		if !slices.Contains(workerCapabilities, c) || slices.Contains(doc.Capabilities[:i], c) {
+		if !slices.Contains(capabilities, c) || slices.Contains(doc.Capabilities[:i], c) {
 			return &workerInfo{Failure: "version document: capabilities names an undeclared or repeated capability"}
 		}
 	}
@@ -202,8 +242,9 @@ func decodeWorkerDoc(doc []byte, dst any, keys ...string) string {
 // device, stdout is capped, the environment carries no credential, and the
 // process group is killed at the timeout and once the probe exits. The
 // failure it returns names the bound or exit, never what the probe printed;
-// answered is whether worker_bin ran and ended by itself.
-func runProbe(bin string, args []string, timeout time.Duration) (doc []byte, failure string, answered bool) {
+// answered is whether worker_bin ran and ended by itself, and exit the code it
+// failed with when that is what failed it.
+func runProbe(bin string, args []string, timeout time.Duration) (doc []byte, failure string, answered bool, exit int) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
@@ -215,22 +256,22 @@ func runProbe(bin string, args []string, timeout time.Duration) (doc []byte, fai
 	cmd.Stdout = out
 	err := cmd.Start()
 	if err != nil {
-		return nil, "could not start: " + err.Error(), false
+		return nil, "could not start: " + err.Error(), false, 0
 	}
 	err = cmd.Wait()
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	var exit *exec.ExitError
+	var exited *exec.ExitError
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		return nil, fmt.Sprintf("killed at its %s bound", timeout), false
+		return nil, fmt.Sprintf("killed at its %s bound", timeout), false, 0
 	case out.over:
-		return nil, fmt.Sprintf("stdout exceeded %d bytes", probeStdoutLimit), true
-	case errors.As(err, &exit) && exit.ExitCode() >= 0:
-		return nil, fmt.Sprintf("exited %d", exit.ExitCode()), true
+		return nil, fmt.Sprintf("stdout exceeded %d bytes", probeStdoutLimit), true, 0
+	case errors.As(err, &exited) && exited.ExitCode() >= 0:
+		return nil, fmt.Sprintf("exited %d", exited.ExitCode()), true, exited.ExitCode()
 	case err != nil:
-		return nil, "did not exit cleanly", false
+		return nil, "did not exit cleanly", false, 0
 	}
-	return out.buf.Bytes(), "", true
+	return out.buf.Bytes(), "", true, 0
 }
 
 // probeEnviron is a probe's from-scratch environment: what a CLI needs to

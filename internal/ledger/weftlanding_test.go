@@ -48,7 +48,7 @@ func TestSchemaFourMigratesToFiveKeepingV1RunsHistorical(t *testing.T) {
 	}
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "19" {
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "20" {
 		t.Fatalf("version = %q %v", version, err)
 	}
 	finished, err := s.GetWeftRun("r-20260913T142233Z-6b2f0c1a")
@@ -154,7 +154,7 @@ func TestUngradedReconcileKeepsStopAndFailureClass(t *testing.T) {
 		if err := s.MarkWeftRunning(run.ID, 2, 12346, "weft-worker/v2"); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.RecordWeftObserved(run.ID, 2, "", WeftObserved{"not_done", "not_done", "not_done"}, "2026-10-03T09:00:00.000Z"); err != nil {
+		if err := s.RecordWeftObserved(run.ID, 2, "", WeftObserved{FastForward: "not_done", Push: "not_done", MarkDone: "not_done"}, "2026-10-03T09:00:00.000Z"); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.RecordWeftReconciled(run.ID, 2, "", WeftLanding{State: WeftSettlementNone}); err != nil {
@@ -278,7 +278,7 @@ func TestLandIntentNeedsTheRecordedGradedHead(t *testing.T) {
 	if err := s.MarkWeftRunning(ungraded.ID, 2, 12346, "weft-worker/v2"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordWeftObserved(ungraded.ID, 2, "finished", WeftObserved{"not_done", "not_done", "not_done"}, "2026-10-03T09:00:00.000Z"); err != nil {
+	if err := s.RecordWeftObserved(ungraded.ID, 2, "finished", WeftObserved{FastForward: "not_done", Push: "not_done", MarkDone: "not_done"}, "2026-10-03T09:00:00.000Z"); err != nil {
 		t.Fatal(err)
 	}
 	for _, at := range [][2]string{{"", ""}, {"head", "base"}} {
@@ -406,7 +406,7 @@ func TestReconcileReadingCannotUndoAFinishedGrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, outcome := range []string{"", "halted", "failed", "stopped"} {
-		if err := s.RecordWeftObserved(run.ID, 2, outcome, WeftObserved{"done", "not_done", "not_done"}, "2026-10-03T09:01:00.000Z"); err == nil {
+		if err := s.RecordWeftObserved(run.ID, 2, outcome, WeftObserved{FastForward: "done", Push: "not_done", MarkDone: "not_done"}, "2026-10-03T09:01:00.000Z"); err == nil {
 			t.Fatalf("observed %q on a finished grade was recorded", outcome)
 		}
 		if err := s.RecordWeftReconciled(run.ID, 2, outcome, WeftLanding{State: WeftSettlementNone}); err == nil {
@@ -446,7 +446,7 @@ func TestReconciledGradeIsTheLostSegmentsGrade(t *testing.T) {
 			if err := s.MarkWeftRunning(run.ID, 2, 12346, "weft-worker/v2"); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.RecordWeftObserved(run.ID, 2, tt.outcome, WeftObserved{"not_done", "not_done", "not_done"}, "2026-10-03T09:00:00.000Z"); err != nil {
+			if err := s.RecordWeftObserved(run.ID, 2, tt.outcome, WeftObserved{FastForward: "not_done", Push: "not_done", MarkDone: "not_done"}, "2026-10-03T09:00:00.000Z"); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.RecordWeftReconciled(run.ID, 2, tt.outcome, WeftLanding{State: WeftSettlementNone}); err != nil {
@@ -549,7 +549,7 @@ func TestLostReconcileReadingAnUnfinishedGradeSettlesAsReconciled(t *testing.T) 
 			if err := s.MarkWeftRunning(run.ID, 2, 12346, "weft-worker/v2"); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.RecordWeftObserved(run.ID, 2, outcome, WeftObserved{"not_done", "not_done", "not_done"}, "2026-10-03T09:00:00.000Z"); err != nil {
+			if err := s.RecordWeftObserved(run.ID, 2, outcome, WeftObserved{FastForward: "not_done", Push: "not_done", MarkDone: "not_done"}, "2026-10-03T09:00:00.000Z"); err != nil {
 				t.Fatal(err)
 			}
 			if reconcile, err := s.FailWeftSegment(run.ID, 2, failure.Died, "reconcile exited with no terminal event"); err != nil || reconcile {
@@ -617,5 +617,166 @@ func TestNotLandedNamesTheReviewedHead(t *testing.T) {
 	}
 	if got.SettlementState != WeftSettlementNotLanded || got.SettlementCommit.String != "head" {
 		t.Fatalf("not_landed naming no commit = %+v", got)
+	}
+}
+
+// A ledger from before the install step and the handoff opens with its runs
+// owing and handing over neither, and takes both.
+func TestSchemaNineteenMigratesToTwenty(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runs.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := lostLanding(t, s, "demo/migrated")
+	for _, stmt := range []string{`ALTER TABLE weft_segments DROP COLUMN observed_install`, `ALTER TABLE weft_runs DROP COLUMN handoff`, `UPDATE schema_meta SET value='19' WHERE key='schema_version'`} {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatalf("migrate 19 to 20: %v", err)
+	}
+	defer s.Close()
+	var version string
+	if err := s.db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema_version'`).Scan(&version); err != nil || version != "20" {
+		t.Fatalf("version = %q %v", version, err)
+	}
+	if got, err := s.GetWeftRun(run.ID); err != nil || got.Handoff != nil || len(got.Steps) != 2 || len(got.Segments) != 2 {
+		t.Fatalf("run after 19 to 20 = %+v %v", got, err)
+	}
+	if err := s.RecordWeftHandoff(run.ID, []byte(`{"policy":"p"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordWeftObserved(run.ID, 2, "finished", WeftObserved{FastForward: "done", Push: "done", Install: "not_done", MarkDone: "not_done"}, "2026-10-03T09:01:00.000Z"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetWeftRun(run.ID); err != nil || string(got.Handoff) != `{"policy":"p"}` {
+		t.Fatalf("run after a handoff = %+v %v", got, err)
+	}
+}
+
+// lostLanding is a run lost behind its push, its reconcile running.
+func lostLanding(t *testing.T, s *Store, ticket string) *WeftRun {
+	t.Helper()
+	run := landingRun(t, s, ticket)
+	if err := s.RecordWeftGraded(run.ID, 1, "finished", false, "", "", "", "", "head", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []string{WeftStepFastForward, WeftStepPush} {
+		if _, err := s.RecordWeftLandIntent(run.ID, 1, step, "main", "head", "base", "2026-10-03T09:00:00.000Z"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordWeftLandResult(run.ID, 1, step, "done", "", "2026-10-03T09:00:01.000Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reconcile, err := s.FailWeftSegment(run.ID, 1, failure.Died, "worker exited with no terminal event"); err != nil || !reconcile {
+		t.Fatalf("lost landing = %v %v", reconcile, err)
+	}
+	if err := s.MarkWeftRunning(run.ID, 2, 12346, "weft-worker/v2"); err != nil {
+		t.Fatal(err)
+	}
+	return run
+}
+
+// A lost reconcile leaves the landing at the install only where the run is
+// known to owe one: a later reconcile lost before it read anything still
+// knows it from the earlier one.
+func TestLostReconcileNamesAnOwedInstall(t *testing.T) {
+	for _, tt := range []struct{ install, step string }{
+		{"", WeftStepMarkDone},
+		{WeftInstallNotRequired, WeftStepMarkDone},
+		{"done", WeftStepMarkDone},
+		{"not_done", WeftStepInstall},
+		{"unknown", WeftStepInstall},
+	} {
+		t.Run("observed "+tt.install, func(t *testing.T) {
+			s := newStore(t)
+			run := lostLanding(t, s, "demo/owed")
+			if err := s.RecordWeftObserved(run.ID, 2, "finished", WeftObserved{FastForward: "done", Push: "done", Install: tt.install, MarkDone: "not_done"}, "2026-10-03T09:01:00.000Z"); err != nil {
+				t.Fatal(err)
+			}
+			for segment := 2; segment <= 3; segment++ {
+				if _, err := s.FailWeftSegment(run.ID, segment, failure.Died, "worker exited with no terminal event"); err != nil {
+					t.Fatal(err)
+				}
+				got, err := s.GetWeftRun(run.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.SettlementState != WeftSettlementNotLanded || got.SettlementStep.String != tt.step ||
+					(stepOf(got.Steps, WeftStepInstall) != nil) != (tt.install == "done") {
+					t.Fatalf("segment %d lost = %+v, want it at %s", segment, got, tt.step)
+				}
+				if segment == 3 {
+					break
+				}
+				if err := s.withTx(func(tx *sql.Tx) error {
+					if _, err := claimMaintenanceSegmentTx(tx, run.ID, WeftSegmentReconcile, filepath.Join(t.TempDir(), "runs"), testClock); err != nil {
+						return err
+					}
+					_, err := tx.Exec(`UPDATE weft_runs SET phase=?,settlement_state=?,settlement_step=NULL,settlement_reason=NULL WHERE id=?`,
+						WeftPhaseSettling, WeftSettlementReconciling, run.ID)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.MarkWeftRunning(run.ID, 3, 12347, "weft-worker/v2"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// What a landing owes is fixed by the run's base, so a not_required read after
+// a recorded install step excuses nothing: the reading is kept, and the ticket
+// step and a landed behind it are refused.
+func TestNotRequiredDoesNotExcuseARecordedInstall(t *testing.T) {
+	s := newStore(t)
+	run := lostLanding(t, s, "demo/contradicted")
+	observe := func(segment int, install, markDone string) {
+		t.Helper()
+		if err := s.RecordWeftObserved(run.ID, segment, "finished", WeftObserved{FastForward: "done", Push: "done", Install: install, MarkDone: markDone}, "2026-10-03T09:01:00.000Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(2, "not_done", "not_done")
+	if acked, err := s.RecordWeftLandIntent(run.ID, 2, WeftStepInstall, "main", "head", "base", "2026-10-03T09:01:01.000Z"); err != nil || !acked {
+		t.Fatalf("install intent = %v %v", acked, err)
+	}
+	if _, err := s.FailWeftSegment(run.ID, 2, failure.Died, "worker exited with no terminal event"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.withTx(func(tx *sql.Tx) error {
+		if _, err := claimMaintenanceSegmentTx(tx, run.ID, WeftSegmentReconcile, filepath.Join(t.TempDir(), "runs"), testClock); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE weft_runs SET phase=?,settlement_state=?,settlement_step=NULL,settlement_reason=NULL WHERE id=?`,
+			WeftPhaseSettling, WeftSettlementReconciling, run.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkWeftRunning(run.ID, 3, 12347, "weft-worker/v2"); err != nil {
+		t.Fatal(err)
+	}
+	observe(3, WeftInstallNotRequired, "not_done")
+	if acked, err := s.RecordWeftLandIntent(run.ID, 3, WeftStepMarkDone, "main", "head", "base", "2026-10-03T09:02:00.000Z"); acked || err == nil ||
+		!strings.Contains(err.Error(), "before install was done") {
+		t.Fatalf("mark_done intent = %v %v, want it refused for the install", acked, err)
+	}
+	observe(3, WeftInstallNotRequired, "done")
+	if err := s.RecordWeftReconciled(run.ID, 3, "finished", WeftLanding{State: WeftSettlementLanded, Branch: "main", Commit: "head"}); err == nil ||
+		!strings.Contains(err.Error(), "with install not done") {
+		t.Fatalf("landed = %v, want it refused for the install", err)
+	}
+	if _, err := s.FailWeftSegment(run.ID, 3, failure.Protocol, "landing reported landed with install not done"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetWeftRun(run.ID); err != nil || got.SettlementState != WeftSettlementNotLanded || got.SettlementStep.String != WeftStepInstall {
+		t.Fatalf("run = %+v %v, want it held at the install", got, err)
 	}
 }

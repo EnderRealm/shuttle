@@ -130,6 +130,28 @@ func TestWorkerCheckRefusesUndeclaredEventKey(t *testing.T) {
 	}
 }
 
+// A directory's extensions subdirectory is read with it, its handoff held to
+// the contract's shape.
+func TestWorkerCheckReadsExtensionFixtures(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join(weftfixtures.Dir(t, "."), "extensions", "worker-segment.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(doc), `"kind":"suite"`, `"kind":"other"`, 1)
+	if edited == string(doc) {
+		t.Fatal("extensions/worker-segment.ndjson has no suite check")
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "extensions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "extensions", "worker-segment.ndjson"), []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = runWorkerCheck(t, versionWorker(t, "", ""), dir)
+	wantWorkerCheck(t, err, exitWorkerIncompatible, "handoff checks[0].kind is not one the contract declares")
+}
+
 func TestWorkerCheckRefusesUnknownCapability(t *testing.T) {
 	fixtures := weftfixtures.Dir(t, ".")
 	for _, tt := range []struct{ name, old, new, want string }{
